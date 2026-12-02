@@ -20,8 +20,8 @@ from hires.help_texts import HELP, help_message, short_hint  # noqa: E402
 
 GUI = os.path.join(ROOT, "gui.py")
 
-#: The services this run covers (goal: Spotify, TIDAL, YouTube, SoundCloud).
-SERVICES = ("SoundCloud", "Spotify", "TIDAL", "YouTube")
+#: The services this run covers (goal: Spotify, TIDAL, YouTube, SoundCloud; later Audible Books).
+SERVICES = ("Audible Books", "SoundCloud", "Spotify", "TIDAL", "YouTube")
 
 #: Settings whose recommendation must be visible next to the field (A9).
 VISIBLE = (

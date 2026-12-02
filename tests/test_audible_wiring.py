@@ -10,8 +10,10 @@ sources instead of importing gui.py, like tests/test_default_settings.py.
 import ast
 import os
 import re
+import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
 GUI_PY = os.path.join(REPO, "gui.py")
 PLATFORM = "Audible Books"
 MODULE = "audiblebooks"
@@ -61,6 +63,7 @@ def test_default_credentials_make_the_platform_detectable():
         value = block.values[[k.value for k in block.keys].index(PLATFORM)]
         assert _string_map(value) == {
             "locale": "de", "auth_file": "./config/audible-auth.json", "mp3_bitrate": "128k",
+            "output_format": "mp3",
         }
 
 
@@ -129,16 +132,53 @@ def test_auth_file_check_resolves_like_the_module(tmp_path):
     assert has_auth(absolute, app) is False
 
 
-def test_audible_search_offers_only_books():
+def test_audible_search_offers_authors_and_books():
+    """Christof: search by title, author etc. The module answers "artist" (authors) and "album" (books)."""
     func = _function("update_search_types")
     for node in ast.walk(func):
         if isinstance(node, ast.Dict):
             keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
             if "youtube" in keys:
                 value = node.values[keys.index("audible books")]
-                assert [e.value for e in value.elts] == ["album"]
+                assert [e.value for e in value.elts] == ["artist", "album"]
                 return
     raise AssertionError("platform_types not found")
+
+
+def test_switching_to_audible_selects_the_book_search():
+    """Regression (review): with "artist" listed first, a switch from "track" landed on the author search."""
+    namespace = {}
+    exec(compile(ast.Module(body=[_function("_default_search_type")], type_ignores=[]), GUI_PY, "exec"), namespace)
+    pick = namespace["_default_search_type"]
+    assert pick(["artist", "album"]) == "album"
+    assert pick(["track", "album", "artist"]) == "track"
+    assert pick(["playlist", "channel"]) == "playlist"
+    assert pick([]) == ""
+    func = _function("update_search_types")
+    assert any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_default_search_type"
+               for n in ast.walk(func))
+
+
+def test_output_format_is_a_dropdown_with_help():
+    """Christof: choose the format, with a "?" that explains the difference on hover."""
+    # The "?" comes from the generic _hires_help(label, f"credentials.{platform_name}.{key}") on every
+    # credential label (checked in test_help_coverage.py); it shows once HELP has the key.
+    func = _function("_create_credential_tab_content")
+    options = [
+        [e.value for e in n.value.elts] for n in ast.walk(func)
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.List)
+        and any(isinstance(t, ast.Name) and t.id == "format_options" for t in n.targets)
+    ]
+    assert options == [["mp3", "m4b"]]
+    combos = [
+        n for n in ast.walk(func)
+        if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "CTkComboBox"
+        and any(kw.arg == "values" and getattr(kw.value, "id", None) == "format_options" for kw in n.keywords)
+    ]
+    assert len(combos) == 1, "no mp3/m4b dropdown in the credential tab"
+    from hires.help_texts import HELP
+    entry = HELP["credentials.Audible Books.output_format"]
+    assert "mp3:" in entry.text and "m4b:" in entry.text and ".m4a" in entry.text and entry.recommendation
 
 
 def test_login_dialog_is_registered_for_the_module():
@@ -158,16 +198,30 @@ def test_login_dialog_title_is_not_fixed_to_amazon_music():
     assert "service_name" in [a.arg for a in func.args.args]
 
 
-def _audible_url_helpers():
-    wanted = {"AUDIBLE_STORE_DOMAINS", "audible_book_url"}
+def _audible_url_helpers(name="audible_book_url"):
+    wanted = {"AUDIBLE_STORE_DOMAINS", "audible_book_url", "audible_author_url"}
     picked = [
         node for node in _tree().body
         if (isinstance(node, ast.FunctionDef) and node.name in wanted)
         or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets))
     ]
-    namespace = {}
+    from urllib.parse import quote
+    namespace = {"quote": quote}
     exec(compile(ast.Module(body=picked, type_ignores=[]), GUI_PY, "exec"), namespace)
-    return namespace["audible_book_url"]
+    return namespace[name]
+
+
+def test_author_hits_link_to_the_authors_books_in_the_library():
+    """Author ids are an ASIN or "name:<name>"; the module reads them back from ?author=."""
+    from urllib.parse import parse_qs, urlparse
+    url = _audible_url_helpers("audible_author_url")
+    assert url("B000APZOQA", "de") == "https://www.audible.de/library/titles?author=B000APZOQA"
+    link = url("name:Jane & Doe", "uk")
+    assert link.startswith("https://www.audible.co.uk/library/titles?author=")
+    assert parse_qs(urlparse(link).query)["author"] == ["name:Jane & Doe"]
+    func = _function("build_url_from_result")
+    assert any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "audible_author_url"
+               for n in ast.walk(func)), "artist hits must use the author link"
 
 
 def test_search_result_becomes_a_book_link_the_module_parses():
@@ -179,6 +233,8 @@ def test_search_result_becomes_a_book_link_the_module_parses():
     assert url("B004V0JJZS", "") == "https://www.audible.de/pd/B004V0JJZS"
     assert url("B004V0JJZS", "xx") == "https://www.audible.de/pd/B004V0JJZS"
     assert url("B004V0JJZS", "br") == "https://www.audible.com.br/pd/B004V0JJZS"
+    # Books listed under an author carry the module's "@list" marker; the link is the plain book.
+    assert url("B004V0JJZS@list", "de") == "https://www.audible.de/pd/B004V0JJZS"
 
 
 def test_chapter_rows_link_to_their_chapter():

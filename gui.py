@@ -118,7 +118,7 @@ from PIL import Image, ImageDraw, ImageTk
 from pathlib import Path
 from tkinter import ttk
 from tqdm import tqdm
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import pickle
 import traceback
 import logging
@@ -13421,6 +13421,13 @@ def on_platform_change(*args):
     except NameError: pass
     except Exception as e: print(f"Error in on_platform_change: {e}")
 
+def _default_search_type(available_types):
+    """Type picked when the previous one is not offered: track, else album (Audible books), else the first."""
+    for preferred in ("track", "album"):
+        if preferred in available_types:
+            return preferred
+    return available_types[0] if available_types else ""
+
 def update_search_types(platform):
     global type_var, type_combo, app
     # Normalize platform for lookup
@@ -13436,8 +13443,8 @@ def update_search_types(platform):
         "youtube": ["track", "playlist", "channel"],
         "beatport": ["track", "artist", "playlist", "album", "label"],
         "beatsource": ["track", "artist", "playlist", "album", "label"],
-        # Every Audible hit is a book; its chapters are the tracks inside it.
-        "audible books": ["album"],
+        # Authors in your library, and books (title, author, narrator, series); chapters are the tracks.
+        "audible books": ["artist", "album"],
     }
     
     raw_types = platform_types.get(platform_key, base_types[:])
@@ -13463,7 +13470,7 @@ def update_search_types(platform):
                         match = next((v for v in available_types if v.strip().lower() == base), None)
                         if match: break
 
-            target = match or ("track" if "track" in available_types else (available_types[0] if available_types else ""))
+            target = match or _default_search_type(available_types)
             
             # 4. Set selection with extreme prejudice (delayed to prevent library reset)
             def _force_selection(val):
@@ -16246,8 +16253,15 @@ AUDIBLE_STORE_DOMAINS = {
 def audible_book_url(asin, locale, chapter=None):
     """Book page for a search hit; the Audible Books module reads the ASIN (and ?chapter=) from it."""
     domain = AUDIBLE_STORE_DOMAINS.get((locale or "").strip().lower(), "audible.de")
+    asin = str(asin).removesuffix("@list")  # the module marks books of an author list
     url = f"https://www.{domain}/pd/{asin}"
     return f"{url}?chapter={chapter}" if chapter else url
+
+
+def audible_author_url(author_id, locale):
+    """The author's books in your library; the module reads the id (ASIN or "name:<name>") from ?author=."""
+    domain = AUDIBLE_STORE_DOMAINS.get((locale or "").strip().lower(), "audible.de")
+    return f"https://www.{domain}/library/titles?author={quote(str(author_id), safe='')}"
 
 
 def build_url_from_result(result_data):
@@ -16285,6 +16299,8 @@ def build_url_from_result(result_data):
     # Audible Books: hits are books; chapter rows carry the module's id "ASIN:index".
     if p_lower == "audiblebooks":
         audible_creds = (current_settings.get("credentials", {}).get("Audible Books") or {}) if 'current_settings' in globals() else {}
+        if t_lower == "artist":
+            return audible_author_url(item_id, audible_creds.get("locale", "de"))
         asin, _, chapter = str(item_id).partition(":")
         return audible_book_url(asin, audible_creds.get("locale", "de"), chapter or None)
 
@@ -17890,6 +17906,20 @@ def _create_credential_tab_content(platform_name, tab_frame):
                     w.bind("<Button-2>", show_context_menu)
                     w.bind("<Control-Button-1>", show_context_menu)
                 
+                continue
+
+            if platform_name == "Audible Books" and key == "output_format":
+                # mp3 per chapter or the whole book as m4b; the "?" behind the label explains the difference.
+                format_options = ["mp3", "m4b"]
+                if str(current_value).strip().lower() not in format_options:
+                    current_value = "mp3"
+                var = tkinter.StringVar(value=str(current_value).strip().lower())
+                format_combo = customtkinter.CTkComboBox(
+                    grid_parent, values=format_options, variable=var, width=100, state="readonly",
+                    command=lambda _c, p=platform_name, k=key: _auto_save_credential_change(p, k),
+                )
+                format_combo.grid(row=i, column=1, sticky="w", padx=10, pady=pady_config)
+                settings_vars['credentials'][platform_name][key] = var
                 continue
 
             if platform_name == "YouTube" and key == "download_mode":
@@ -20285,7 +20315,7 @@ if __name__ == "__main__":
                 "LRCLIB": {},
                 "YouTube": { "cookies_path": "./config/youtube-cookies.txt", "download_pause_seconds": 10, "download_mode": "sequential" },
                 # Login happens in the browser on first use (audible_oauth_flow); the device is kept in auth_file.
-                "Audible Books": { "locale": "de", "auth_file": "./config/audible-auth.json", "mp3_bitrate": "128k" }
+                "Audible Books": { "locale": "de", "auth_file": "./config/audible-auth.json", "mp3_bitrate": "128k", "output_format": "mp3" }
             }
         }
         installed_platform_keys = []
