@@ -145,21 +145,40 @@ def test_audible_search_offers_authors_and_books():
     raise AssertionError("platform_types not found")
 
 
+def test_switching_to_audible_selects_the_book_search():
+    """Regression (review): with "artist" listed first, a switch from "track" landed on the author search."""
+    namespace = {}
+    exec(compile(ast.Module(body=[_function("_default_search_type")], type_ignores=[]), GUI_PY, "exec"), namespace)
+    pick = namespace["_default_search_type"]
+    assert pick(["artist", "album"]) == "album"
+    assert pick(["track", "album", "artist"]) == "track"
+    assert pick(["playlist", "channel"]) == "playlist"
+    assert pick([]) == ""
+    func = _function("update_search_types")
+    assert any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_default_search_type"
+               for n in ast.walk(func))
+
+
 def test_output_format_is_a_dropdown_with_help():
     """Christof: choose the format, with a "?" that explains the difference on hover."""
     # The "?" comes from the generic _hires_help(label, f"credentials.{platform_name}.{key}") on every
     # credential label (checked in test_help_coverage.py); it shows once HELP has the key.
     func = _function("_create_credential_tab_content")
+    options = [
+        [e.value for e in n.value.elts] for n in ast.walk(func)
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.List)
+        and any(isinstance(t, ast.Name) and t.id == "format_options" for t in n.targets)
+    ]
+    assert options == [["mp3", "m4b"]]
     combos = [
         n for n in ast.walk(func)
         if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "CTkComboBox"
-        and any(kw.arg == "values" and isinstance(kw.value, ast.List)
-                and [e.value for e in kw.value.elts] == ["mp3", "m4b"] for kw in n.keywords)
+        and any(kw.arg == "values" and getattr(kw.value, "id", None) == "format_options" for kw in n.keywords)
     ]
     assert len(combos) == 1, "no mp3/m4b dropdown in the credential tab"
     from hires.help_texts import HELP
     entry = HELP["credentials.Audible Books.output_format"]
-    assert "chapter" in entry.text and "M4B" in entry.text and entry.recommendation
+    assert "mp3:" in entry.text and "m4b:" in entry.text and ".m4a" in entry.text and entry.recommendation
 
 
 def test_login_dialog_is_registered_for_the_module():

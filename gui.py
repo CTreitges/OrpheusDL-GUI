@@ -13421,6 +13421,13 @@ def on_platform_change(*args):
     except NameError: pass
     except Exception as e: print(f"Error in on_platform_change: {e}")
 
+def _default_search_type(available_types):
+    """Type picked when the previous one is not offered: track, else album (Audible books), else the first."""
+    for preferred in ("track", "album"):
+        if preferred in available_types:
+            return preferred
+    return available_types[0] if available_types else ""
+
 def update_search_types(platform):
     global type_var, type_combo, app
     # Normalize platform for lookup
@@ -13463,7 +13470,7 @@ def update_search_types(platform):
                         match = next((v for v in available_types if v.strip().lower() == base), None)
                         if match: break
 
-            target = match or ("track" if "track" in available_types else (available_types[0] if available_types else ""))
+            target = match or _default_search_type(available_types)
             
             # 4. Set selection with extreme prejudice (delayed to prevent library reset)
             def _force_selection(val):
@@ -17907,7 +17914,7 @@ def _create_credential_tab_content(platform_name, tab_frame):
                     current_value = "mp3"
                 var = tkinter.StringVar(value=str(current_value).strip().lower())
                 format_combo = customtkinter.CTkComboBox(
-                    grid_parent, values=["mp3", "m4b"], variable=var, width=100, state="readonly",
+                    grid_parent, values=format_options, variable=var, width=100, state="readonly",
                     command=lambda _c, p=platform_name, k=key: _auto_save_credential_change(p, k),
                 )
                 format_combo.grid(row=i, column=1, sticky="w", padx=10, pady=pady_config)

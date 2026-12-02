@@ -316,12 +316,13 @@ HELP: Dict[str, HelpEntry] = {
     "credentials.Audible Books.output_format": H(
         text=(
             "mp3: one MP3 file per chapter. Re-encoded, plays on every device and in every car.\n"
-            "m4b: the whole book as one M4B-style .m4a file with chapter marks. Original Audible audio, "
-            "no quality loss, smaller; audiobook apps show the chapters and remember where you stopped."
+            "m4b: the whole book as one file with chapter marks, saved as '<author> - <title>.m4a' in the "
+            "download folder. Original Audible audio, no quality loss, smaller; audiobook players show "
+            "the chapters."
         ),
         recommendation=(
-            "m4b for audiobook apps (Apple Books, BookPlayer, Smart AudioBook Player); "
-            "mp3 for old players and car radios."
+            "m4b for audiobook players (BookPlayer, Smart AudioBook Player, VLC); rename the file to "
+            ".m4b if Apple Books should treat it as an audiobook. mp3 for old players and car radios."
         ),
     ),
     # -- Hi-res tabs: Queue -------------------------------------------------------
