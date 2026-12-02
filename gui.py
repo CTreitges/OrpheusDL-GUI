@@ -685,6 +685,7 @@ SERVICE_COLORS = {
     "lrclib": "#4338CA",
     "youtube": "#FF0000",
     "amazonmusic": "#25D1DA",
+    "audiblebooks": "#F8991C",
 }
 
 SERVICE_DISPLAY_NAMES = {
@@ -704,6 +705,8 @@ SERVICE_DISPLAY_NAMES = {
     "lrclib": "LRCLIB",
     "youtube": "YouTube",
     "amazonmusic": "Amazon Music",
+    # Module folder modules/audiblebooks: "audible" would hide the audible package on sys.path.
+    "audiblebooks": "Audible Books",
 }
 
 # Standardized UI Colors
@@ -1270,8 +1273,11 @@ def _amazonmusic_quality_store(display_value: str) -> str:
 AMAZON_MUSIC_OAUTH_OPEN_DELAY_SEC = 10
 
 
-def _show_amazonmusic_oauth_dialog(oauth_url: str, application_name: str) -> str:
-    """Show login dialog: countdown, then open browser; user pastes callback URL."""
+def _show_amazonmusic_oauth_dialog(oauth_url: str, application_name: str, service_name: str = "Amazon Music") -> str:
+    """Show login dialog: countdown, then open browser; user pastes callback URL.
+
+    Also used for Audible (same Amazon login, service_name="Audible").
+    """
     global app
     result = {"url": ""}
 
@@ -1279,7 +1285,7 @@ def _show_amazonmusic_oauth_dialog(oauth_url: str, application_name: str) -> str
     dialog_height = 400
 
     dialog = customtkinter.CTkToplevel(app)
-    dialog.title("Amazon Music login")
+    dialog.title(f"{service_name} login")
     dialog.resizable(False, False)
     dialog.transient(app)
     _center_dialog_on_app(dialog, dialog_width, dialog_height)
@@ -1417,7 +1423,7 @@ def _show_amazonmusic_oauth_dialog(oauth_url: str, application_name: str) -> str
             ).place(relx=0.5, rely=0.5, anchor="center")
         customtkinter.CTkLabel(
             intro,
-            text="Amazon Music — browser login",
+            text=f"{service_name} — browser login",
             font=("Segoe UI", 16, "bold"),
             text_color=WHITE_TEXT_COLOR,
             height=_oauth_title_line_height,
@@ -1427,7 +1433,7 @@ def _show_amazonmusic_oauth_dialog(oauth_url: str, application_name: str) -> str
     else:
         customtkinter.CTkLabel(
             intro,
-            text="Amazon Music — browser login",
+            text=f"{service_name} — browser login",
             font=("Segoe UI", 16, "bold"),
             text_color=WHITE_TEXT_COLOR,
         ).grid(row=grid_row, column=0, columnspan=2, sticky="w", pady=(0, 10))
@@ -1561,8 +1567,8 @@ def _show_amazonmusic_oauth_dialog(oauth_url: str, application_name: str) -> str
     return result["url"]
 
 
-def amazonmusic_oauth_flow_handler(oauth_url: str, application_name: str) -> str:
-    """GUI handler for Amazon Music OAuth (called from module on worker thread)."""
+def amazonmusic_oauth_flow_handler(oauth_url: str, application_name: str, service_name: str = "Amazon Music") -> str:
+    """GUI handler for the Amazon OAuth login of Amazon Music and Audible (called from a module on a worker thread)."""
     global app
     if not oauth_url:
         return ""
@@ -1571,11 +1577,11 @@ def amazonmusic_oauth_flow_handler(oauth_url: str, application_name: str) -> str
 
     def _run_on_main():
         try:
-            result_holder["url"] = _show_amazonmusic_oauth_dialog(oauth_url, application_name)
+            result_holder["url"] = _show_amazonmusic_oauth_dialog(oauth_url, application_name, service_name)
         except Exception as ex:
             result_holder["url"] = ""
             if "output_queue" in globals() and output_queue:
-                output_queue.put(f"Amazon Music login dialog error: {ex}\n")
+                output_queue.put(f"{service_name} login dialog error: {ex}\n")
         finally:
             done.set()
 
@@ -2066,7 +2072,7 @@ def get_searchable_platforms(settings, installed_platform_keys, app_path):
     
     # Filter base by Musixmatch/Genius/LRCLIB (lyrics only) and the user's disabled list
     base = [pk for pk in installed_platform_keys if pk not in ["Musixmatch", "Genius", "LRCLIB"] and pk.lower().replace(" ", "") not in disabled_p]
-    platforms_with_optional_credentials = ["YouTube", "Apple Music", "Deezer", "Qobuz", "Spotify", "SoundCloud", "Beatport", "Beatsource", "TIDAL"]
+    platforms_with_optional_credentials = ["YouTube", "Apple Music", "Deezer", "Qobuz", "Spotify", "SoundCloud", "Beatport", "Beatsource", "TIDAL", "Audible Books"]
     configured = []
     creds = (settings or {}).get("credentials", {})
     try:
@@ -8512,7 +8518,7 @@ def load_settings():
                 settings["globals"]["codecs"]["spatial_codecs"] = True
         if "modules" in file_settings:
             settings["modules"] = copy.deepcopy(file_settings["modules"])
-            platform_map_from_orpheus = { "bugs": "Bugs", "nugs": "Nugs", "soundcloud": "SoundCloud", "tidal": "TIDAL", "qobuz": "Qobuz", "deezer": "Deezer", "idagio": "Idagio", "lrclib": "LRCLIB", "napster": "Napster", "beatport": "Beatport", "beatsource": "Beatsource", "musixmatch": "Musixmatch", "spotify": "Spotify", "applemusic": "Apple Music", "amazonmusic": "Amazon Music", "youtube": "YouTube" }
+            platform_map_from_orpheus = { "bugs": "Bugs", "nugs": "Nugs", "soundcloud": "SoundCloud", "tidal": "TIDAL", "qobuz": "Qobuz", "deezer": "Deezer", "idagio": "Idagio", "lrclib": "LRCLIB", "napster": "Napster", "beatport": "Beatport", "beatsource": "Beatsource", "musixmatch": "Musixmatch", "spotify": "Spotify", "applemusic": "Apple Music", "amazonmusic": "Amazon Music", "youtube": "YouTube", "audiblebooks": "Audible Books" }
             for orpheus_platform, creds_from_file in file_settings["modules"].items():
                 gui_platform = platform_map_from_orpheus.get(orpheus_platform)
                 if gui_platform and gui_platform in DEFAULT_SETTINGS["credentials"]:
@@ -8632,7 +8638,11 @@ def initialize_orpheus():
             # Register GUI handlers for core/module interaction
             orpheus_instance.register_gui_handler("show_missing_component_dialog", show_missing_component_dialog)
             orpheus_instance.register_gui_handler("amazonmusic_oauth_flow", amazonmusic_oauth_flow_handler)
-            
+            orpheus_instance.register_gui_handler(
+                "audible_oauth_flow",
+                lambda url, name: amazonmusic_oauth_flow_handler(url, name, service_name="Audible"),
+            )
+
             if current_settings.get("globals", {}).get("advanced", {}).get("debug_mode", False):
                 print("[Orpheus Init] Orpheus engine initialized successfully.")
             return True
@@ -8929,7 +8939,7 @@ def save_settings(show_confirmation: bool = True):
                       if section_key == "advanced" and item_key == "conversion_flags":
                           continue
                       mapped_orpheus_updates["global"][section_key][item_key] = item_value
-    platform_map_to_orpheus = { "Bugs": "bugs", "Nugs": "nugs", "SoundCloud": "soundcloud", "TIDAL": "tidal", "Qobuz": "qobuz", "Deezer": "deezer", "Idagio": "idagio", "lrclib": "LRCLIB", "Napster": "napster", "Beatport": "beatport", "Beatsource": "beatsource", "Musixmatch": "musixmatch", "Spotify": "spotify", "Apple Music": "applemusic", "Amazon Music": "amazonmusic", "YouTube": "youtube" }
+    platform_map_to_orpheus = { "Bugs": "bugs", "Nugs": "nugs", "SoundCloud": "soundcloud", "TIDAL": "tidal", "Qobuz": "qobuz", "Deezer": "deezer", "Idagio": "idagio", "lrclib": "LRCLIB", "Napster": "napster", "Beatport": "beatport", "Beatsource": "beatsource", "Musixmatch": "musixmatch", "Spotify": "spotify", "Apple Music": "applemusic", "Amazon Music": "amazonmusic", "YouTube": "youtube", "Audible Books": "audiblebooks" }
     for gui_platform, creds in updated_gui_settings.get("credentials", {}).items():
         orpheus_platform = platform_map_to_orpheus.get(gui_platform)
         if not orpheus_platform:
@@ -19256,7 +19266,7 @@ def update_search_platform_dropdown():
         # Platforms shown even before credentials are filled (login happens on first search/download)
         platforms_with_optional_credentials = [
             "YouTube", "Apple Music", "Amazon Music", "Deezer", "Qobuz", "Spotify",
-            "SoundCloud", "Beatport", "Beatsource", "LRCLIB",
+            "SoundCloud", "Beatport", "Beatsource", "LRCLIB", "Audible Books",
         ]
 
         for platform_name_iter in base_available_platforms:
@@ -20231,7 +20241,9 @@ if __name__ == "__main__":
                     "force_login": False,
                 },
                 "LRCLIB": {},
-                "YouTube": { "cookies_path": "./config/youtube-cookies.txt", "download_pause_seconds": 10, "download_mode": "sequential" }
+                "YouTube": { "cookies_path": "./config/youtube-cookies.txt", "download_pause_seconds": 10, "download_mode": "sequential" },
+                # Login happens in the browser on first use (audible_oauth_flow); the device is kept in auth_file.
+                "Audible Books": { "locale": "de", "auth_file": "./config/audible-auth.json", "mp3_bitrate": "128k" }
             }
         }
         installed_platform_keys = []
@@ -21482,8 +21494,8 @@ Unnecessary Lossless-to-Lossless""",
                         _p_map = { 
                             "Bugs": "bugs", "Nugs": "nugs", "SoundCloud": "soundcloud", "TIDAL": "tidal", "Qobuz": "qobuz", 
                             "Deezer": "deezer", "Idagio": "idagio", "LRCLIB": "lrclib", "Napster": "napster", "Beatport": "beatport", 
-                            "Beatsource": "beatsource", "Musixmatch": "musixmatch", "Spotify": "spotify", "Apple Music": "applemusic", 
-                            "YouTube": "youtube" 
+                            "Beatsource": "beatsource", "Musixmatch": "musixmatch", "Spotify": "spotify", "Apple Music": "applemusic",
+                            "YouTube": "youtube", "Audible Books": "audiblebooks"
                         }
                         
                         def _on_platform_toggle(p_gui_name, is_enabled):
@@ -22002,7 +22014,8 @@ Unnecessary Lossless-to-Lossless""",
         module_buttons_data = [
             ("Amazon Music", "https://github.com/bascurtiz/OrpheusDL-amazonmusic"),
             ("Apple Music", "https://github.com/bascurtiz/orpheusdl-applemusic"),
-            ("Beatport", "https://github.com/bascurtiz/orpheusdl-beatport"),
+            ("Audible Books", "https://github.com/CTreitges/orpheusdl-audible"),
+            ("Beatport","https://github.com/bascurtiz/orpheusdl-beatport"),
             ("Beatsource", "https://github.com/bascurtiz/orpheusdl-beatsource"),
             ("Deezer", "https://github.com/bascurtiz/OrpheusDL-deezer"),            
             ("Genius", "https://github.com/Dniel97/orpheusdl-genius"),

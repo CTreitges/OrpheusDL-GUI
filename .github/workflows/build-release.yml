@@ -39,6 +39,11 @@ env:
   # upstream e1eff2e + that fix.
   SOUNDCLOUD_REPO: https://github.com/CTreitges/orpheusdl-soundcloud
   SOUNDCLOUD_REF: d37a40373b978a30f18c46f062eca63608127a09
+  # Audible books (own library, MP3 per chapter). Folder audiblebooks, never
+  # "audible": gui.py puts modules/ first on sys.path, which would hide the
+  # audible package the module imports.
+  AUDIBLE_REPO: https://github.com/CTreitges/orpheusdl-audible
+  AUDIBLE_REF: 2561e7e2b8a72c0931af61c8b9bb13ec8558b843
 
 jobs:
   test:
@@ -116,6 +121,8 @@ jobs:
           git -C modules/soundcloud checkout --quiet "$SOUNDCLOUD_REF"
           grep -q "if i.get('snipped'):" modules/soundcloud/interface.py
           git clone --depth 1 https://github.com/bascurtiz/orpheusdl-youtube                     modules/youtube
+          git clone "$AUDIBLE_REPO" modules/audiblebooks
+          git -C modules/audiblebooks checkout --quiet "$AUDIBLE_REF"
           # Vendored librespot-python: gui.spec bundles vendor/librespot into
           # the frozen app; without it the Spotify module dies at runtime with
           # "No module named librespot". Same recipe as the official

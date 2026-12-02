@@ -81,6 +81,11 @@ if os.path.isdir(_librespot_vendor_root):
     finally:
         sys.path[:] = _spath_saved
 
+# Audible module (modules/audiblebooks): modules ship as data, so PyInstaller never sees
+# its `import audible`; the package also loads its crypto/json providers by name.
+_audible_hiddenimports = collect_submodules("audible")
+print(f"[PyInstaller] Collected audible submodules: {len(_audible_hiddenimports)}")
+
 # Include platforms folder (platform icons)
 PLATFORMS_DIR = os.path.join(SPEC_DIR, 'platforms')
 if os.path.isdir(PLATFORMS_DIR):
@@ -250,7 +255,7 @@ a = Analysis(
         'ifaddr',                   # Dependency for zeroconf
         'pyogg',                    # Dependency for librespot
         'modules.applemusic.interface',
-    ] + ffmpeg_hiddenimports + dc_hiddenimports + iq_hiddenimports + _tkdnd_hiddenimports + structlog_hiddenimports + httpx_retries_hiddenimports + _librespot_hiddenimports + _librespot_player_hi,
+    ] + ffmpeg_hiddenimports + dc_hiddenimports + iq_hiddenimports + _tkdnd_hiddenimports + structlog_hiddenimports + httpx_retries_hiddenimports + _librespot_hiddenimports + _librespot_player_hi + _audible_hiddenimports,
     excludes=['torch', 'cuda', 'pytorch', 'matplotlib', 'pandas', 'numpy'],
     hookspath=['.'],
     hooksconfig={},
