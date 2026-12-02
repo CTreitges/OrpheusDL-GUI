@@ -81,16 +81,64 @@ def test_every_explicit_platform_map_knows_audible():
         assert mapping.get(MODULE) == PLATFORM
 
 
-def test_platform_is_shown_before_login():
-    optional = [
+def _function(name):
+    return next(n for n in _tree().body if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def _optional_lists(func):
+    return [
         [e.value for e in node.value.elts]
-        for node in ast.walk(_tree())
+        for node in ast.walk(func)
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
         and any(isinstance(t, ast.Name) and t.id == "platforms_with_optional_credentials" for t in node.targets)
     ]
-    assert len(optional) >= 2
-    for values in optional:
-        assert PLATFORM in values
+
+
+def test_platform_is_in_the_dropdown_before_login():
+    lists = _optional_lists(_tree())
+    assert any(PLATFORM in values for values in lists)
+
+
+def test_search_all_only_includes_audible_once_signed_in():
+    """Regression (review): "All" searched Audible for everyone and popped the Amazon login."""
+    func = _function("get_searchable_platforms")
+    (values,) = _optional_lists(func)
+    assert PLATFORM not in values
+    calls = [n for n in ast.walk(func) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_audible_has_auth_file"]
+    assert calls
+
+
+def _auth_helper():
+    namespace = {"os": os}
+    exec(compile(ast.Module(body=[_function("_audible_has_auth_file")], type_ignores=[]), GUI_PY, "exec"), namespace)
+    return namespace["_audible_has_auth_file"]
+
+
+def test_auth_file_check_resolves_like_the_module(tmp_path):
+    has_auth = _auth_helper()
+    app = str(tmp_path)
+    (tmp_path / "config").mkdir()
+    assert has_auth({}, app) is False
+    (tmp_path / "config" / "audible-auth.json").write_text("{}")
+    assert has_auth({}, app) is True  # default ./config/audible-auth.json
+    custom = {"credentials": {PLATFORM: {"auth_file": "mine.json"}}}
+    assert has_auth(custom, app) is False
+    (tmp_path / "config" / "mine.json").write_text("{}")
+    assert has_auth(custom, app) is True  # bare names live in config/, like the module
+    absolute = {"credentials": {PLATFORM: {"auth_file": str(tmp_path / "abs.json")}}}
+    assert has_auth(absolute, app) is False
+
+
+def test_audible_search_offers_only_books():
+    func = _function("update_search_types")
+    for node in ast.walk(func):
+        if isinstance(node, ast.Dict):
+            keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+            if "youtube" in keys:
+                value = node.values[keys.index("audible books")]
+                assert [e.value for e in value.elts] == ["album"]
+                return
+    raise AssertionError("platform_types not found")
 
 
 def test_login_dialog_is_registered_for_the_module():
@@ -130,6 +178,16 @@ def test_search_result_becomes_a_book_link_the_module_parses():
     assert url("B004V0JJZS", "us") == "https://www.audible.com/pd/B004V0JJZS"
     assert url("B004V0JJZS", "") == "https://www.audible.de/pd/B004V0JJZS"
     assert url("B004V0JJZS", "xx") == "https://www.audible.de/pd/B004V0JJZS"
+    assert url("B004V0JJZS", "br") == "https://www.audible.com.br/pd/B004V0JJZS"
+
+
+def test_chapter_rows_link_to_their_chapter():
+    """Regression (review): chapter ids "ASIN:index" became /pd/ASIN:3, which the module rejected."""
+    url = _audible_url_helpers()
+    assert url("B004V0JJZS", "de", chapter="3") == "https://www.audible.de/pd/B004V0JJZS?chapter=3"
+    func = _function("build_url_from_result")
+    assert any(isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "partition"
+               for n in ast.walk(func)), "build_url_from_result must split ASIN:index"
 
 
 def test_url_builder_routes_audible_results():

@@ -2065,6 +2065,21 @@ def _amazonmusic_has_loginstorage(app_path) -> bool:
         return False
 
 
+def _audible_has_auth_file(settings, app_path) -> bool:
+    """Audible Books is signed in once its auth file exists (resolved like the module does).
+
+    Searching it without one opens the Amazon login, so "All" leaves it out until then.
+    """
+    creds = ((settings or {}).get("credentials", {}) or {}).get("Audible Books", {}) or {}
+    path = str(creds.get("auth_file") or "./config/audible-auth.json").strip()
+    if not os.path.isabs(path):
+        if path.startswith("./") or path.startswith(".\\"):
+            path = os.path.join(app_path, path[2:])
+        else:
+            path = os.path.join(app_path, "config", path)
+    return os.path.isfile(path)
+
+
 def get_searchable_platforms(settings, installed_platform_keys, app_path):
     """Return list of platform names that can be searched: YouTube, Apple Music, Deezer, and others (optional credentials)."""
     # Get disabled platforms from settings
@@ -2072,7 +2087,7 @@ def get_searchable_platforms(settings, installed_platform_keys, app_path):
     
     # Filter base by Musixmatch/Genius/LRCLIB (lyrics only) and the user's disabled list
     base = [pk for pk in installed_platform_keys if pk not in ["Musixmatch", "Genius", "LRCLIB"] and pk.lower().replace(" ", "") not in disabled_p]
-    platforms_with_optional_credentials = ["YouTube", "Apple Music", "Deezer", "Qobuz", "Spotify", "SoundCloud", "Beatport", "Beatsource", "TIDAL", "Audible Books"]
+    platforms_with_optional_credentials = ["YouTube", "Apple Music", "Deezer", "Qobuz", "Spotify", "SoundCloud", "Beatport", "Beatsource", "TIDAL"]
     configured = []
     creds = (settings or {}).get("credentials", {})
     try:
@@ -2082,6 +2097,10 @@ def get_searchable_platforms(settings, installed_platform_keys, app_path):
     for platform_name in base:
         if platform_name == "Amazon Music":
             if _amazonmusic_has_loginstorage(app_path):
+                configured.append(platform_name)
+            continue
+        if platform_name == "Audible Books":
+            if _audible_has_auth_file(settings, app_path):
                 configured.append(platform_name)
             continue
         if platform_name in platforms_with_optional_credentials:
@@ -13416,7 +13435,9 @@ def update_search_types(platform):
     platform_types = {
         "youtube": ["track", "playlist", "channel"],
         "beatport": ["track", "artist", "playlist", "album", "label"],
-        "beatsource": ["track", "artist", "playlist", "album", "label"]
+        "beatsource": ["track", "artist", "playlist", "album", "label"],
+        # Every Audible hit is a book; its chapters are the tracks inside it.
+        "audible books": ["album"],
     }
     
     raw_types = platform_types.get(platform_key, base_types[:])
@@ -16218,13 +16239,15 @@ def _amazonmusic_context_menu_options(selected_items: list) -> list[tuple[str, s
 AUDIBLE_STORE_DOMAINS = {
     "de": "audible.de", "us": "audible.com", "uk": "audible.co.uk", "fr": "audible.fr", "it": "audible.it",
     "es": "audible.es", "ca": "audible.ca", "au": "audible.com.au", "jp": "audible.co.jp", "in": "audible.in",
+    "br": "audible.com.br",
 }
 
 
-def audible_book_url(asin, locale):
-    """Book page for a search hit; the Audible Books module reads the ASIN from it."""
+def audible_book_url(asin, locale, chapter=None):
+    """Book page for a search hit; the Audible Books module reads the ASIN (and ?chapter=) from it."""
     domain = AUDIBLE_STORE_DOMAINS.get((locale or "").strip().lower(), "audible.de")
-    return f"https://www.{domain}/pd/{asin}"
+    url = f"https://www.{domain}/pd/{asin}"
+    return f"{url}?chapter={chapter}" if chapter else url
 
 
 def build_url_from_result(result_data):
@@ -16259,10 +16282,11 @@ def build_url_from_result(result_data):
         "applemusic": {"track": "song", "album": "album", "artist": "artist", "playlist": "playlist"}
     }
 
-    # Audible Books: every hit is a book (album); chapters are only reachable through it.
+    # Audible Books: hits are books; chapter rows carry the module's id "ASIN:index".
     if p_lower == "audiblebooks":
         audible_creds = (current_settings.get("credentials", {}).get("Audible Books") or {}) if 'current_settings' in globals() else {}
-        return audible_book_url(item_id, audible_creds.get("locale", "de"))
+        asin, _, chapter = str(item_id).partition(":")
+        return audible_book_url(asin, audible_creds.get("locale", "de"), chapter or None)
 
     # YouTube URL building - uses video/playlist/channel URL format
     if p_lower == "youtube":
