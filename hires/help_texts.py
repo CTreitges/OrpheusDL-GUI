@@ -297,6 +297,33 @@ HELP: Dict[str, HelpEntry] = {
         recommendation="Sequential: parallel YouTube downloads trigger bot checks quickly.",
         short="Recommended: Sequential.",
     ),
+    # -- Audible Books ------------------------------------------------------------
+    "credentials.Audible Books.locale": H(
+        text="Audible marketplace of your account: de, us, uk, fr, it, es, ca, au, jp, in or br.",
+        recommendation="The store you buy your books in; your library and sign-in belong to that store.",
+    ),
+    "credentials.Audible Books.auth_file": H(
+        text="File that keeps the registered device after the first Amazon sign-in.",
+        recommendation=(
+            "Keep the default ./config/audible-auth.json. If downloads start failing with sign-in "
+            "errors, delete the file and sign in again."
+        ),
+    ),
+    "credentials.Audible Books.mp3_bitrate": H(
+        text="Bitrate of the MP3 files when Output Format is mp3. Not used for m4b.",
+        recommendation="128k: speech sounds clean and a ten-hour book takes about 580 MB.",
+    ),
+    "credentials.Audible Books.output_format": H(
+        text=(
+            "mp3: one MP3 file per chapter. Re-encoded, plays on every device and in every car.\n"
+            "m4b: the whole book as one M4B-style .m4a file with chapter marks. Original Audible audio, "
+            "no quality loss, smaller; audiobook apps show the chapters and remember where you stopped."
+        ),
+        recommendation=(
+            "m4b for audiobook apps (Apple Books, BookPlayer, Smart AudioBook Player); "
+            "mp3 for old players and car radios."
+        ),
+    ),
     # -- Hi-res tabs: Queue -------------------------------------------------------
     "hires.queue.pause": H(
         text="Stops the next item from starting. A download that is running finishes.",
