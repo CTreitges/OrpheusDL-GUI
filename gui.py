@@ -16214,6 +16214,19 @@ def _amazonmusic_context_menu_options(selected_items: list) -> list[tuple[str, s
     return options
 
 
+#: Audible store domain per marketplace (the module's "locale" setting); unknown -> audible.de.
+AUDIBLE_STORE_DOMAINS = {
+    "de": "audible.de", "us": "audible.com", "uk": "audible.co.uk", "fr": "audible.fr", "it": "audible.it",
+    "es": "audible.es", "ca": "audible.ca", "au": "audible.com.au", "jp": "audible.co.jp", "in": "audible.in",
+}
+
+
+def audible_book_url(asin, locale):
+    """Book page for a search hit; the Audible Books module reads the ASIN from it."""
+    domain = AUDIBLE_STORE_DOMAINS.get((locale or "").strip().lower(), "audible.de")
+    return f"https://www.{domain}/pd/{asin}"
+
+
 def build_url_from_result(result_data):
     platform = result_data.get('platform'); search_type = result_data.get('type'); item_id = result_data.get('id'); raw_result_obj = result_data.get('raw_result')
 
@@ -16245,6 +16258,11 @@ def build_url_from_result(result_data):
         "spotify": {"track": "track", "album": "album", "artist": "artist", "playlist": "playlist"},
         "applemusic": {"track": "song", "album": "album", "artist": "artist", "playlist": "playlist"}
     }
+
+    # Audible Books: every hit is a book (album); chapters are only reachable through it.
+    if p_lower == "audiblebooks":
+        audible_creds = (current_settings.get("credentials", {}).get("Audible Books") or {}) if 'current_settings' in globals() else {}
+        return audible_book_url(item_id, audible_creds.get("locale", "de"))
 
     # YouTube URL building - uses video/playlist/channel URL format
     if p_lower == "youtube":

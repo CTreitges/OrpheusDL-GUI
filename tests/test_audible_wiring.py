@@ -110,6 +110,36 @@ def test_login_dialog_title_is_not_fixed_to_amazon_music():
     assert "service_name" in [a.arg for a in func.args.args]
 
 
+def _audible_url_helpers():
+    wanted = {"AUDIBLE_STORE_DOMAINS", "audible_book_url"}
+    picked = [
+        node for node in _tree().body
+        if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+        or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets))
+    ]
+    namespace = {}
+    exec(compile(ast.Module(body=picked, type_ignores=[]), GUI_PY, "exec"), namespace)
+    return namespace["audible_book_url"]
+
+
+def test_search_result_becomes_a_book_link_the_module_parses():
+    """Regression (review): search hits had no URL, so download and "open in browser" failed."""
+    url = _audible_url_helpers()
+    assert url("B004V0JJZS", "de") == "https://www.audible.de/pd/B004V0JJZS"
+    assert url("B004V0JJZS", " uk ") == "https://www.audible.co.uk/pd/B004V0JJZS"
+    assert url("B004V0JJZS", "us") == "https://www.audible.com/pd/B004V0JJZS"
+    assert url("B004V0JJZS", "") == "https://www.audible.de/pd/B004V0JJZS"
+    assert url("B004V0JJZS", "xx") == "https://www.audible.de/pd/B004V0JJZS"
+
+
+def test_url_builder_routes_audible_results():
+    func = next(n for n in _tree().body if isinstance(n, ast.FunctionDef) and n.name == "build_url_from_result")
+    calls = [n for n in ast.walk(func) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "audible_book_url"]
+    compares = [n for n in ast.walk(func) if isinstance(n, ast.Compare)
+                and any(isinstance(c, ast.Constant) and c.value == MODULE for c in n.comparators)]
+    assert calls and compares
+
+
 def test_release_build_clones_the_pinned_module():
     workflow = _read(".github", "workflows", "build-release.yml")
     assert "AUDIBLE_REPO: https://github.com/CTreitges/orpheusdl-audible" in workflow
