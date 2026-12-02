@@ -233,6 +233,8 @@ def test_search_result_becomes_a_book_link_the_module_parses():
     assert url("B004V0JJZS", "") == "https://www.audible.de/pd/B004V0JJZS"
     assert url("B004V0JJZS", "xx") == "https://www.audible.de/pd/B004V0JJZS"
     assert url("B004V0JJZS", "br") == "https://www.audible.com.br/pd/B004V0JJZS"
+    # Books listed under an author carry the module's "@list" marker; the link is the plain book.
+    assert url("B004V0JJZS@list", "de") == "https://www.audible.de/pd/B004V0JJZS"
 
 
 def test_chapter_rows_link_to_their_chapter():

@@ -16253,6 +16253,7 @@ AUDIBLE_STORE_DOMAINS = {
 def audible_book_url(asin, locale, chapter=None):
     """Book page for a search hit; the Audible Books module reads the ASIN (and ?chapter=) from it."""
     domain = AUDIBLE_STORE_DOMAINS.get((locale or "").strip().lower(), "audible.de")
+    asin = str(asin).removesuffix("@list")  # the module marks books of an author list
     url = f"https://www.{domain}/pd/{asin}"
     return f"{url}?chapter={chapter}" if chapter else url
 
