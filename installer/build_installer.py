@@ -27,6 +27,7 @@ from bootstrap_extras import ensure_shaka_packager, ensure_mp4decrypt
 AVAILABLE_MODULES = [
     "amazonmusic",
     "applemusic",
+    "audiblebooks",
     "beatport",
     "beatsource",
     "deezer",
@@ -43,6 +44,7 @@ AVAILABLE_MODULES = [
 MODULE_NAMES = {
     "amazonmusic": "Amazon Music",
     "applemusic": "Apple Music",
+    "audiblebooks": "Audible Books",
     "beatport": "Beatport",
     "beatsource": "Beatsource",
     "deezer": "Deezer",
