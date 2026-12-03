@@ -813,9 +813,36 @@ def _get_ffmpeg_path():
     return resolved or 'ffmpeg'
 
 
+# Progress of the FFmpeg download for the bottom progress bar. The download
+# thread only writes this number; Tk is touched in the main thread
+# (update_log_area -> _show_ffmpeg_download_progress).
+# None: no FFmpeg download, 0..1: downloading, _FFMPEG_DOWNLOAD_OVER: just ended.
+_FFMPEG_DOWNLOAD_OVER = -1.0
+_ffmpeg_download_fraction = None
+
+
+def _show_ffmpeg_download_progress():
+    """Main thread: mirror the FFmpeg download on the bottom progress bar.
+
+    A running music download owns that bar (it runs back and forth) and is
+    left alone; when it ends, the next call shows the FFmpeg download again.
+    """
+    global _ffmpeg_download_fraction
+    fraction = _ffmpeg_download_fraction
+    if fraction is None:
+        return
+    over = fraction == _FFMPEG_DOWNLOAD_OVER
+    if over:
+        _ffmpeg_download_fraction = None
+    if globals().get('download_process_active'):
+        return
+    if 'progress_bar' in globals() and progress_bar and progress_bar.winfo_exists():
+        progress_bar.set(0 if over else fraction)
+
+
 def _install_ffmpeg_on_windows():
     """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
-    global _ffmpeg_cache
+    global _ffmpeg_cache, _ffmpeg_download_fraction
     if platform.system() != 'Windows' or not getattr(sys, 'frozen', False):
         return False
     from hires import ffmpeg_setup
@@ -826,8 +853,16 @@ def _install_ffmpeg_on_windows():
         else:
             print(f'[FFmpeg] {text}')
 
+    def on_progress(done, total):
+        global _ffmpeg_download_fraction
+        _ffmpeg_download_fraction = done / total if total else 0.0
+
     app_dir = get_script_directory()
-    if not ffmpeg_setup.ensure(app_dir, say):
+    try:
+        installed = ffmpeg_setup.ensure(app_dir, say, on_progress=on_progress)
+    finally:
+        _ffmpeg_download_fraction = _FFMPEG_DOWNLOAD_OVER  # the bar goes back to empty
+    if not installed:
         return False
     # The search on start found nothing and remembered that, here and in the
     # core (the import-time call above runs the core's finder): look again.
@@ -11002,6 +11037,12 @@ def update_log_area():
     global output_queue, app, _has_shown_unavailable_warning, _current_download_context, _pause_countdown_line_start
     is_searching = bool(globals().get("search_process_active", False) and not globals().get("download_process_active", False))
     try:
+        # Hi-Res suite: the one-time FFmpeg download shows on the bottom progress bar.
+        try:
+            _show_ffmpeg_download_progress()
+        except Exception as _bar_error:
+            globals()['_ffmpeg_download_fraction'] = None  # never let the bar stall the log
+            print(f"[FFmpeg] Progress bar not updated: {_bar_error}")
         messages_processed = 0
         start_time = time.time()
         if is_searching:
