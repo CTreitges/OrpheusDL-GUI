@@ -208,6 +208,17 @@ class TestEnsure:
         assert blocks == [(1, 100), (2, 100), (3, 100), (50, 100), (100, 100)]
         assert [line for line in said if "download:" in line] == ["FFmpeg download: 50 %"]
 
+    def test_a_broken_progress_bar_does_not_cost_the_download(self, tmp_path):
+        def installer(app_dir, progress):
+            progress(50, 100)
+            progress(100, 100)
+
+        def broken(done, total):
+            raise RuntimeError("no widget")
+
+        assert fs.ensure(str(tmp_path), lambda text: None, installer, on_progress=broken) is True
+        assert fs.failed_attempts(str(tmp_path)) == 0
+
     def test_failure_says_why_and_never_raises(self, tmp_path):
         said = []
 
@@ -334,38 +345,52 @@ def start_check_installs_before_it_warns(source=None) -> bool:
 
 def gui_nodes(*names):
     """Top-level functions and assignments of gui.py with these names, in file order."""
-    found = []
+    found, seen = [], set()
     for node in _gui_tree().body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
+        if isinstance(node, ast.FunctionDef):
+            matching = {node.name} & set(names)
+        elif isinstance(node, ast.Assign):
+            matching = {t.id for t in node.targets if isinstance(t, ast.Name)} & set(names)
+        else:
+            continue
+        if matching:
             found.append(node)
-        elif isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id in names for t in node.targets):
-            found.append(node)
-    assert {getattr(n, "name", None) or n.targets[0].id for n in found} == set(names)
+            seen |= matching
+    assert seen == set(names), f"gui.py lacks {sorted(set(names) - seen)}"
     return found
 
 
 class FakeBar:
+    """The bottom bar: "indeterminate" (runs back and forth) while music downloads."""
+
     def __init__(self):
         self.values = []
+        self.mode = "determinate"
 
     def winfo_exists(self):
         return True
+
+    def cget(self, name):
+        assert name == "mode"
+        return self.mode
 
     def set(self, value):
         self.values.append(value)
 
 
+BAR_STATE = ("_FFMPEG_DOWNLOAD_OVER", "_ffmpeg_download_fraction", "_ffmpeg_bar_shown", "_ffmpeg_bar_failed")
+
+
 def load_bar(**state):
     namespace = {"progress_bar": FakeBar()}
-    nodes = gui_nodes("_FFMPEG_DOWNLOAD_OVER", "_ffmpeg_download_fraction", "_show_ffmpeg_download_progress")
+    nodes = gui_nodes(*BAR_STATE, "_show_ffmpeg_download_progress")
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(GUI_PY), "exec"), namespace)
     namespace.update(state)
     return namespace
 
 
 def load_helper(tmp_path, *, system, frozen, ensure_result, monkeypatch):
-    nodes = gui_nodes("_FFMPEG_DOWNLOAD_OVER", "_ffmpeg_download_fraction", "_install_ffmpeg_on_windows")
+    nodes = gui_nodes(*BAR_STATE, "_install_ffmpeg_on_windows")
     calls = []
 
     def fake_ensure(app_dir, say, on_progress):
@@ -492,21 +517,67 @@ class TestProgressBar:
         assert namespace["_ffmpeg_download_fraction"] is None
 
     def test_a_running_music_download_keeps_the_bar(self):
-        namespace = load_bar(download_process_active=True)
+        namespace = load_bar()
+        bar = namespace["progress_bar"]
+        bar.mode = "indeterminate"
+        namespace["_ffmpeg_download_fraction"] = 0.4
+        namespace["_show_ffmpeg_download_progress"]()
+        assert bar.values == []
+        # ... and FFmpeg gets it back when the music download ends
+        bar.mode = "determinate"
+        namespace["_show_ffmpeg_download_progress"]()
+        assert bar.values == [0.4]
+
+    def test_the_pause_between_queued_downloads_is_still_a_music_download(self):
+        """gui.py clears download_process_active between queue items but the
+        bar keeps running; a value set then would not be visible."""
+        namespace = load_bar(download_process_active=False)
+        namespace["progress_bar"].mode = "indeterminate"
         namespace["_ffmpeg_download_fraction"] = 0.4
         namespace["_show_ffmpeg_download_progress"]()
         assert namespace["progress_bar"].values == []
-        # ... and gets it back when the music download ends
-        namespace["download_process_active"] = False
-        namespace["_show_ffmpeg_download_progress"]()
-        assert namespace["progress_bar"].values == [0.4]
 
     def test_ffmpeg_ending_during_a_music_download_does_not_reset_its_bar(self):
-        namespace = load_bar(download_process_active=True)
+        namespace = load_bar()
+        namespace["progress_bar"].mode = "indeterminate"
         namespace["_ffmpeg_download_fraction"] = namespace["_FFMPEG_DOWNLOAD_OVER"]
         namespace["_show_ffmpeg_download_progress"]()
         assert namespace["progress_bar"].values == []
         assert namespace["_ffmpeg_download_fraction"] is None
+
+    def test_an_unchanged_value_is_not_drawn_again(self):
+        namespace = load_bar()
+        namespace["_ffmpeg_download_fraction"] = 0.4
+        for _ in range(5):
+            namespace["_show_ffmpeg_download_progress"]()
+        assert namespace["progress_bar"].values == [0.4]
+
+    def test_after_a_music_download_the_same_value_is_drawn_again(self):
+        """The music download empties the bar when it ends."""
+        namespace = load_bar()
+        bar = namespace["progress_bar"]
+        namespace["_ffmpeg_download_fraction"] = 0.4
+        namespace["_show_ffmpeg_download_progress"]()
+        bar.mode = "indeterminate"
+        namespace["_show_ffmpeg_download_progress"]()
+        bar.mode = "determinate"
+        namespace["_show_ffmpeg_download_progress"]()
+        assert bar.values == [0.4, 0.4]
+
+    def test_a_bar_that_failed_once_is_left_alone(self):
+        namespace = load_bar(_ffmpeg_bar_failed=True)
+        namespace["_ffmpeg_download_fraction"] = 0.4
+        namespace["_show_ffmpeg_download_progress"]()
+        assert namespace["progress_bar"].values == []
+
+    def test_the_log_loop_gives_up_on_a_failing_bar(self):
+        """Otherwise the same error is printed on every tick of the download."""
+        loop = gui_nodes("update_log_area")[0]
+        handlers = [h for h in ast.walk(loop) if isinstance(h, ast.ExceptHandler)]
+        assert any(
+            isinstance(node, ast.Constant) and node.value == "_ffmpeg_bar_failed"
+            for handler in handlers for node in ast.walk(handler)
+        )
 
     def test_a_window_that_is_not_built_yet_is_no_error(self):
         namespace = load_bar()

@@ -819,25 +819,34 @@ def _get_ffmpeg_path():
 # None: no FFmpeg download, 0..1: downloading, _FFMPEG_DOWNLOAD_OVER: just ended.
 _FFMPEG_DOWNLOAD_OVER = -1.0
 _ffmpeg_download_fraction = None
+_ffmpeg_bar_shown = None    # what the bar shows of it right now (None: nothing)
+_ffmpeg_bar_failed = False  # the bar could not be set once: left alone from then on
 
 
 def _show_ffmpeg_download_progress():
     """Main thread: mirror the FFmpeg download on the bottom progress bar.
 
-    A running music download owns that bar (it runs back and forth) and is
-    left alone; when it ends, the next call shows the FFmpeg download again.
+    A music download owns that bar while it runs back and forth (also in the
+    pauses between queued items, where download_process_active is False) and
+    is left alone; once it lets go, the next call shows the FFmpeg download
+    again. The bar is only redrawn when the value changed.
     """
-    global _ffmpeg_download_fraction
+    global _ffmpeg_download_fraction, _ffmpeg_bar_shown
     fraction = _ffmpeg_download_fraction
-    if fraction is None:
+    if fraction is None or _ffmpeg_bar_failed:
         return
     over = fraction == _FFMPEG_DOWNLOAD_OVER
     if over:
         _ffmpeg_download_fraction = None
-    if globals().get('download_process_active'):
+    if not ('progress_bar' in globals() and progress_bar and progress_bar.winfo_exists()):
         return
-    if 'progress_bar' in globals() and progress_bar and progress_bar.winfo_exists():
-        progress_bar.set(0 if over else fraction)
+    if progress_bar.cget("mode") != "determinate":
+        _ffmpeg_bar_shown = None  # it resets the bar when it ends: show ours again then
+        return
+    value = 0 if over else fraction
+    if value != _ffmpeg_bar_shown:
+        progress_bar.set(value)
+    _ffmpeg_bar_shown = None if over else value
 
 
 def _install_ffmpeg_on_windows():
@@ -11041,7 +11050,8 @@ def update_log_area():
         try:
             _show_ffmpeg_download_progress()
         except Exception as _bar_error:
-            globals()['_ffmpeg_download_fraction'] = None  # never let the bar stall the log
+            # Said once; the download goes on, the log lines every 25 % remain.
+            globals()['_ffmpeg_bar_failed'] = True
             print(f"[FFmpeg] Progress bar not updated: {_bar_error}")
         messages_processed = 0
         start_time = time.time()

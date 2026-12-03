@@ -172,7 +172,10 @@ def ensure(
     def progress(done: int, total: int) -> None:
         received[0] = done
         if on_progress is not None:
-            on_progress(done, total)
+            try:
+                on_progress(done, total)
+            except Exception:
+                pass  # a display problem must not cost the download
         percent = done * 100 // total if total else 0
         if percent >= last_shown[0] + PROGRESS_STEP and percent < 100:
             last_shown[0] = percent - percent % PROGRESS_STEP
