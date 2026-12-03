@@ -148,11 +148,18 @@ def _note_failed_attempt(app_dir: str) -> None:
         pass
 
 
-def ensure(app_dir: str, say: Callable[[str], None], installer: Callable[..., str] = install) -> bool:
+def ensure(
+    app_dir: str,
+    say: Callable[[str], None],
+    installer: Callable[..., str] = install,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> bool:
     """Install ffmpeg into ``app_dir`` and tell the user about it via ``say``.
 
     ``True`` when ``ffmpeg.exe`` is in place afterwards. Never raises: when it
     fails, the caller shows the manual install instructions instead.
+    ``on_progress(done, total)`` gets every block of the download, for a
+    progress bar; ``say`` only gets a line every PROGRESS_STEP percent.
     """
     if failed_attempts(app_dir) >= MAX_ATTEMPTS:
         say(f"FFmpeg not found. Installing it automatically failed {MAX_ATTEMPTS} times; please install it yourself.")
@@ -164,6 +171,11 @@ def ensure(app_dir: str, say: Callable[[str], None], installer: Callable[..., st
 
     def progress(done: int, total: int) -> None:
         received[0] = done
+        if on_progress is not None:
+            try:
+                on_progress(done, total)
+            except Exception:
+                pass  # a display problem must not cost the download
         percent = done * 100 // total if total else 0
         if percent >= last_shown[0] + PROGRESS_STEP and percent < 100:
             last_shown[0] = percent - percent % PROGRESS_STEP

@@ -517,8 +517,10 @@ Audible module cannot decrypt a book (every chapter fails). On start the
 Windows app looks for FFmpeg (setting, app folder, PATH); if there is none, it
 downloads one pinned build once (114 MB, `hires/ffmpeg_setup.py`), checks size
 and SHA-256 with the same code as the update download, and puts `ffmpeg.exe`
-next to `OrpheusDL_GUI.exe`. The log shows the progress; the archive is removed
-again. Only if that fails does the "FFmpeg Not Found" dialog with the manual
+next to `OrpheusDL_GUI.exe`. The log shows a line every 25 % and the progress
+bar at the bottom of the window fills with the download (a music download that
+runs at the same time keeps the bar; FFmpeg takes it back afterwards). The
+archive is removed again. Only if that fails does the "FFmpeg Not Found" dialog with the manual
 steps appear. An FFmpeg you installed yourself is never replaced. macOS and
 Linux are unchanged (Homebrew / package manager).
 

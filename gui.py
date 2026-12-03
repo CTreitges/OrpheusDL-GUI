@@ -813,9 +813,45 @@ def _get_ffmpeg_path():
     return resolved or 'ffmpeg'
 
 
+# Progress of the FFmpeg download for the bottom progress bar. The download
+# thread only writes this number; Tk is touched in the main thread
+# (update_log_area -> _show_ffmpeg_download_progress).
+# None: no FFmpeg download, 0..1: downloading, _FFMPEG_DOWNLOAD_OVER: just ended.
+_FFMPEG_DOWNLOAD_OVER = -1.0
+_ffmpeg_download_fraction = None
+_ffmpeg_bar_shown = None    # what the bar shows of it right now (None: nothing)
+_ffmpeg_bar_failed = False  # the bar could not be set once: left alone from then on
+
+
+def _show_ffmpeg_download_progress():
+    """Main thread: mirror the FFmpeg download on the bottom progress bar.
+
+    A music download owns that bar while it runs back and forth (also in the
+    pauses between queued items, where download_process_active is False) and
+    is left alone; once it lets go, the next call shows the FFmpeg download
+    again. The bar is only redrawn when the value changed.
+    """
+    global _ffmpeg_download_fraction, _ffmpeg_bar_shown
+    fraction = _ffmpeg_download_fraction
+    if fraction is None or _ffmpeg_bar_failed:
+        return
+    over = fraction == _FFMPEG_DOWNLOAD_OVER
+    if over:
+        _ffmpeg_download_fraction = None
+    if not ('progress_bar' in globals() and progress_bar and progress_bar.winfo_exists()):
+        return
+    if progress_bar.cget("mode") != "determinate":
+        _ffmpeg_bar_shown = None  # it resets the bar when it ends: show ours again then
+        return
+    value = 0 if over else fraction
+    if value != _ffmpeg_bar_shown:
+        progress_bar.set(value)
+    _ffmpeg_bar_shown = None if over else value
+
+
 def _install_ffmpeg_on_windows():
     """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
-    global _ffmpeg_cache
+    global _ffmpeg_cache, _ffmpeg_download_fraction
     if platform.system() != 'Windows' or not getattr(sys, 'frozen', False):
         return False
     from hires import ffmpeg_setup
@@ -826,8 +862,16 @@ def _install_ffmpeg_on_windows():
         else:
             print(f'[FFmpeg] {text}')
 
+    def on_progress(done, total):
+        global _ffmpeg_download_fraction
+        _ffmpeg_download_fraction = done / total if total else 0.0
+
     app_dir = get_script_directory()
-    if not ffmpeg_setup.ensure(app_dir, say):
+    try:
+        installed = ffmpeg_setup.ensure(app_dir, say, on_progress=on_progress)
+    finally:
+        _ffmpeg_download_fraction = _FFMPEG_DOWNLOAD_OVER  # the bar goes back to empty
+    if not installed:
         return False
     # The search on start found nothing and remembered that, here and in the
     # core (the import-time call above runs the core's finder): look again.
@@ -11002,6 +11046,13 @@ def update_log_area():
     global output_queue, app, _has_shown_unavailable_warning, _current_download_context, _pause_countdown_line_start
     is_searching = bool(globals().get("search_process_active", False) and not globals().get("download_process_active", False))
     try:
+        # Hi-Res suite: the one-time FFmpeg download shows on the bottom progress bar.
+        try:
+            _show_ffmpeg_download_progress()
+        except Exception as _bar_error:
+            # Said once; the download goes on, the log lines every 25 % remain.
+            globals()['_ffmpeg_bar_failed'] = True
+            print(f"[FFmpeg] Progress bar not updated: {_bar_error}")
         messages_processed = 0
         start_time = time.time()
         if is_searching:
