@@ -43,7 +43,7 @@ env:
   # "audible": gui.py puts modules/ first on sys.path, which would hide the
   # audible package the module imports.
   AUDIBLE_REPO: https://github.com/CTreitges/orpheusdl-audible
-  AUDIBLE_REF: 1955427e39b1863f21bc617eb091a142218e3a44
+  AUDIBLE_REF: 6ee768015c55f4581477cc2eea323745ef9a3471
 
 jobs:
   test:
