@@ -509,6 +509,29 @@ same server.
 **Releasing.** Push a tag `v2.0.3-hires.N`: the build bakes the version in and
 attaches the ZIP; GitHub adds the SHA-256 `digest` to the asset by itself.
 
+### FFmpeg comes by itself (Windows)
+
+The release ZIP holds only the EXE, and an update swaps only the EXE, so FFmpeg
+never reaches the folder on its own. Without it nothing converts and the
+Audible module cannot decrypt a book (every chapter fails). On start the
+Windows app looks for FFmpeg (setting, app folder, PATH); if there is none, it
+downloads one pinned build once (114 MB, `hires/ffmpeg_setup.py`), checks size
+and SHA-256 with the same code as the update download, and puts `ffmpeg.exe`
+next to `OrpheusDL_GUI.exe`. The log shows the progress; the archive is removed
+again. Only if that fails does the "FFmpeg Not Found" dialog with the manual
+steps appear. An FFmpeg you installed yourself is never replaced. macOS and
+Linux are unchanged (Homebrew / package manager).
+
+This runs on every start, so it also covers the first start after an update,
+and it does not depend on "Don't show this message again": that box hides the
+dialog, not the download. Being offline is simply tried again on the next
+start. A download that arrived but could not be installed (virus scanner, full
+disk) is repeated at most three times per build; after that only the dialog
+shows (`update/ffmpeg-attempts`; delete the file to try again).
+
+The build is pinned in `hires/ffmpeg_setup.py` (version, address, size, digest,
+path inside the archive); to move to a newer one, change those together.
+
 ---
 
 ## Help markers and recommendations

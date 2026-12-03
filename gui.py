@@ -813,6 +813,32 @@ def _get_ffmpeg_path():
     return resolved or 'ffmpeg'
 
 
+def _install_ffmpeg_on_windows():
+    """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
+    global _ffmpeg_cache
+    if platform.system() != 'Windows' or not getattr(sys, 'frozen', False):
+        return False
+    from hires import ffmpeg_setup
+
+    def say(text):
+        if 'output_queue' in globals() and output_queue:
+            output_queue.put(f'|GRAY|{text}|RESET|\n')
+        else:
+            print(f'[FFmpeg] {text}')
+
+    app_dir = get_script_directory()
+    if not ffmpeg_setup.ensure(app_dir, say):
+        return False
+    # The search on start found nothing and remembered that, here and in the
+    # core (the import-time call above runs the core's finder): look again.
+    import utils.utils as _core_utils
+    _ffmpeg_cache = None
+    _core_utils._ffmpeg_cache = None
+    if app_dir not in os.environ.get('PATH', '').split(os.pathsep):
+        os.environ['PATH'] = app_dir + os.pathsep + os.environ.get('PATH', '')
+    return True
+
+
 def _repair_ffmpeg_path_in_settings(settings, persist_to_file=False):
     """
     Fix a stale ffmpeg_path (e.g. C:\\orpheusdl\\ffmpeg.exe after install to Program Files).
@@ -22133,6 +22159,11 @@ Unnecessary Lossless-to-Lossless""",
             def _run_ffmpeg_check_and_show_warning():
                 configured = current_settings.get("globals", {}).get("advanced", {}).get("ffmpeg_path", "ffmpeg")
                 if not locate_ffmpeg(configured, extra_search_dirs=_ffmpeg_search_directories()):
+                    # Hi-Res suite: the Windows release ships no ffmpeg, so the app
+                    # fetches it once itself (hires/ffmpeg_setup.py). The manual
+                    # instructions below only show when that fails.
+                    if _install_ffmpeg_on_windows():
+                        return
                     try:
                         app.after(1000, _show_ffmpeg_install_message)
                     except:
