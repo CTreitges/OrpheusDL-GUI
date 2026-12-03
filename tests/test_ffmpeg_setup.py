@@ -139,6 +139,45 @@ class TestInstall:
         assert (tmp_path / "ffmpeg.exe").read_bytes() == b"MZ the user's own"
 
 
+    def test_a_disk_problem_is_not_called_a_damaged_download(self, tmp_path):
+        """A file that cannot be put in place (scanner, full disk) says so."""
+        (tmp_path / "ffmpeg.exe").mkdir()  # nothing can be renamed onto a folder
+        with FakeGitHub() as gh:
+            with pytest.raises(su.UpdateError, match="could not be written"):
+                install_from(gh, tmp_path, good_archive())
+        assert files_in(tmp_path) == []
+
+    def test_unpacking_never_puts_a_part_file_next_to_the_program(self, tmp_path, monkeypatch):
+        seen = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            seen.append((Path(src).relative_to(tmp_path).as_posix(), files_in(tmp_path)))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(fs.os, "replace", spy)
+        with FakeGitHub() as gh:
+            install_from(gh, tmp_path, good_archive())
+        # the last rename is the unpacked program: it waited in update/
+        assert seen[-1] == ("update/ffmpeg.exe.part", ["update/ffmpeg.exe.part", "update/ffmpeg.zip"])
+
+    def test_what_a_killed_app_leaves_is_removed_on_the_next_start(self, tmp_path):
+        update = tmp_path / "update"
+        update.mkdir()
+        for name in ("ffmpeg.exe.part", "ffmpeg.zip", "ffmpeg.zip.part"):
+            (update / name).write_bytes(b"half")
+        su.cleanup_leftovers(str(tmp_path))
+        assert files_in(tmp_path) == []
+
+    def test_part_file_in_a_missing_folder_is_a_write_error(self, tmp_path):
+        archive = tmp_path / "a.zip"
+        archive.write_bytes(good_archive())
+        with pytest.raises(su.UpdateError, match="could not be written"):
+            fs.extract_ffmpeg(str(archive), str(tmp_path / "ffmpeg.exe"),
+                              part=str(tmp_path / "missing" / "ffmpeg.exe.part"))
+        assert files_in(tmp_path) == ["a.zip"]
+
+
 # -- ensure: what the user sees -----------------------------------------------
 
 class TestEnsure:
@@ -187,6 +226,61 @@ class TestEnsure:
         assert (tmp_path / "ffmpeg.exe").read_bytes() == FFMPEG_BYTES
 
 
+class TestAttempts:
+    """A download that arrives but cannot be installed must not repeat forever."""
+
+    @staticmethod
+    def arrives_then_fails(calls):
+        def installer(app_dir, progress):
+            calls.append(app_dir)
+            progress(100, 100)
+            raise su.UpdateError("ffmpeg.exe could not be written (PermissionError)")
+        return installer
+
+    def test_after_three_wasted_downloads_it_stops_downloading(self, tmp_path):
+        calls, said = [], []
+        for _ in range(fs.MAX_ATTEMPTS):
+            assert fs.ensure(str(tmp_path), said.append, self.arrives_then_fails(calls)) is False
+        assert len(calls) == fs.MAX_ATTEMPTS
+        assert fs.failed_attempts(str(tmp_path)) == fs.MAX_ATTEMPTS
+
+        said.clear()
+        assert fs.ensure(str(tmp_path), said.append, self.arrives_then_fails(calls)) is False
+        assert len(calls) == fs.MAX_ATTEMPTS  # no fourth download
+        assert said == [f"FFmpeg not found. Installing it automatically failed {fs.MAX_ATTEMPTS} times; "
+                        "please install it yourself."]
+
+    def test_being_offline_is_tried_again_on_every_start(self, tmp_path):
+        calls = []
+
+        def offline(app_dir, progress):
+            calls.append(app_dir)
+            raise su.UpdateError("download failed (URLError)")
+
+        for _ in range(fs.MAX_ATTEMPTS + 2):
+            fs.ensure(str(tmp_path), lambda text: None, offline)
+        assert len(calls) == fs.MAX_ATTEMPTS + 2
+        assert fs.failed_attempts(str(tmp_path)) == 0
+
+    def test_success_forgets_earlier_failures(self, tmp_path):
+        fs.ensure(str(tmp_path), lambda text: None, self.arrives_then_fails([]))
+        assert fs.failed_attempts(str(tmp_path)) == 1
+        assert fs.ensure(str(tmp_path), lambda text: None, lambda app_dir, progress: "ok") is True
+        assert fs.failed_attempts(str(tmp_path)) == 0
+        assert not (tmp_path / "update" / fs.ATTEMPTS_NAME).exists()
+
+    def test_a_newer_build_starts_counting_again(self, tmp_path, monkeypatch):
+        for _ in range(fs.MAX_ATTEMPTS):
+            fs.ensure(str(tmp_path), lambda text: None, self.arrives_then_fails([]))
+        monkeypatch.setattr(fs, "FFMPEG_VERSION", "99.0")
+        assert fs.failed_attempts(str(tmp_path)) == 0
+
+    def test_unreadable_counter_counts_as_none(self, tmp_path):
+        (tmp_path / "update").mkdir()
+        (tmp_path / "update" / fs.ATTEMPTS_NAME).write_text("garbage", encoding="utf-8")
+        assert fs.failed_attempts(str(tmp_path)) == 0
+
+
 # -- gui.py: called on start --------------------------------------------------
 # gui.py cannot be imported in tests (Tk, customtkinter); like
 # tests/test_gui_contract.py these read its source. The helper itself is run
@@ -196,15 +290,33 @@ def _gui_tree(source=None):
     return ast.parse(source if source is not None else GUI_PY.read_text(encoding="utf-8"))
 
 
-def start_check_installs_before_it_warns(source=None) -> bool:
+def _start_check(source=None) -> ast.FunctionDef:
     for node in ast.walk(_gui_tree(source)):
         if isinstance(node, ast.FunctionDef) and node.name == "_run_ffmpeg_check_and_show_warning":
-            return any(
-                isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                and call.func.id == "_install_ffmpeg_on_windows"
-                for call in ast.walk(node)
-            )
+            return node
     raise AssertionError("gui.py has no _run_ffmpeg_check_and_show_warning()")
+
+
+def _is_call_to(node, name) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+
+def start_check_installs_before_it_warns(source=None) -> bool:
+    """`if _install_ffmpeg_on_windows(): return` stands before the dialog is scheduled."""
+    check = _start_check(source)
+    install_line = next(
+        (node.lineno for node in ast.walk(check)
+         if isinstance(node, ast.If) and _is_call_to(node.test, "_install_ffmpeg_on_windows")
+         and any(isinstance(stmt, ast.Return) for stmt in node.body)),
+        None,
+    )
+    warn_line = next(
+        (node.lineno for node in ast.walk(check)
+         if isinstance(node, ast.Call) and any(
+             isinstance(arg, ast.Name) and arg.id == "_show_ffmpeg_install_message" for arg in node.args)),
+        None,
+    )
+    return install_line is not None and warn_line is not None and install_line < warn_line
 
 
 def load_helper(tmp_path, *, system, frozen, ensure_result, monkeypatch):
@@ -219,6 +331,13 @@ def load_helper(tmp_path, *, system, frozen, ensure_result, monkeypatch):
 
     monkeypatch.setattr(fs, "ensure", fake_ensure)
     monkeypatch.setenv("PATH", "C:\\Windows")
+    # The core (utils/utils.py) is not in this repo; the helper resets its cache too.
+    core = types.ModuleType("utils.utils")
+    core._ffmpeg_cache = (False, None)
+    package = types.ModuleType("utils")
+    package.utils = core
+    monkeypatch.setitem(sys.modules, "utils", package)
+    monkeypatch.setitem(sys.modules, "utils.utils", core)
     namespace = {
         "platform": types.SimpleNamespace(system=lambda: system),
         "sys": types.SimpleNamespace(frozen=frozen) if frozen else types.SimpleNamespace(),
@@ -226,6 +345,7 @@ def load_helper(tmp_path, *, system, frozen, ensure_result, monkeypatch):
         "get_script_directory": lambda: str(tmp_path),
         "output_queue": queue.Queue(),
         "_ffmpeg_cache": (False, None),
+        "core": core,
     }
     exec(compile(ast.Module(body=[func], type_ignores=[]), str(GUI_PY), "exec"), namespace)
     return namespace, calls
@@ -240,12 +360,32 @@ class TestGuiWiring:
             "if _install_ffmpeg_on_windows():", "if False:")
         assert not start_check_installs_before_it_warns(source)
 
+    def test_the_wiring_check_notices_a_dialog_despite_success(self):
+        source = GUI_PY.read_text(encoding="utf-8")
+        marker = "                    if _install_ffmpeg_on_windows():\n                        return\n"
+        assert marker in source
+        no_return = source.replace(marker, marker.replace("return", "pass"))
+        assert not start_check_installs_before_it_warns(no_return)
+
+    def test_a_hidden_warning_does_not_stop_the_install(self):
+        """"Don't show this message again" hides the dialog, never the download:
+        people without ffmpeg are the ones who ticked it."""
+        tree = _gui_tree()
+        helper = next(n for n in tree.body
+                      if isinstance(n, ast.FunctionDef) and n.name == "_install_ffmpeg_on_windows")
+        for func in (_start_check(), helper):
+            strings = [n.value for n in ast.walk(func)
+                       if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            assert "hide_ffmpeg_warning" not in strings
+
     def test_installed_ffmpeg_is_found_from_then_on(self, tmp_path, monkeypatch):
         namespace, calls = load_helper(tmp_path, system="Windows", frozen=True,
                                        ensure_result=True, monkeypatch=monkeypatch)
         assert namespace["_install_ffmpeg_on_windows"]() is True
         assert calls == [str(tmp_path)]
-        assert namespace["_ffmpeg_cache"] is None  # the "not found" from the start is forgotten
+        # the "not found" from the start is forgotten, in gui.py and in the core
+        assert namespace["_ffmpeg_cache"] is None
+        assert namespace["core"]._ffmpeg_cache is None
         assert os.environ["PATH"].split(os.pathsep)[0] == str(tmp_path)
         assert namespace["output_queue"].get_nowait() == "|GRAY|hello from ensure|RESET|\n"
 
@@ -254,6 +394,7 @@ class TestGuiWiring:
                                    ensure_result=False, monkeypatch=monkeypatch)
         assert namespace["_install_ffmpeg_on_windows"]() is False
         assert namespace["_ffmpeg_cache"] == (False, None)
+        assert namespace["core"]._ffmpeg_cache == (False, None)
         assert os.environ["PATH"] == "C:\\Windows"
 
     @pytest.mark.parametrize("system, frozen", [("Darwin", True), ("Linux", True), ("Windows", False)])

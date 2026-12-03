@@ -829,7 +829,11 @@ def _install_ffmpeg_on_windows():
     app_dir = get_script_directory()
     if not ffmpeg_setup.ensure(app_dir, say):
         return False
-    _ffmpeg_cache = None  # the search on start found nothing; look again from now on
+    # The search on start found nothing and remembered that, here and in the
+    # core (the import-time call above runs the core's finder): look again.
+    import utils.utils as _core_utils
+    _ffmpeg_cache = None
+    _core_utils._ffmpeg_cache = None
     if app_dir not in os.environ.get('PATH', '').split(os.pathsep):
         os.environ['PATH'] = app_dir + os.pathsep + os.environ.get('PATH', '')
     return True

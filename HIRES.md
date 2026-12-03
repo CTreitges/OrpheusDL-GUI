@@ -522,6 +522,13 @@ again. Only if that fails does the "FFmpeg Not Found" dialog with the manual
 steps appear. An FFmpeg you installed yourself is never replaced. macOS and
 Linux are unchanged (Homebrew / package manager).
 
+This runs on every start, so it also covers the first start after an update,
+and it does not depend on "Don't show this message again": that box hides the
+dialog, not the download. Being offline is simply tried again on the next
+start. A download that arrived but could not be installed (virus scanner, full
+disk) is repeated at most three times per build; after that only the dialog
+shows (`update/ffmpeg-attempts`; delete the file to try again).
+
 The build is pinned in `hires/ffmpeg_setup.py` (version, address, size, digest,
 path inside the archive); to move to a newer one, change those together.
 
