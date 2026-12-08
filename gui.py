@@ -64,8 +64,16 @@ os.environ['PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION'] = 'python'
 
 from utils.vendor_bootstrap import bootstrap_vendor_paths
 bootstrap_vendor_paths()
-# OrpheusDL ced62b5 (2026-08-17) dropped insert_gamdl_sys_path: gamdl comes from
-# pip now (gamdl>=3.8.5 in the core's requirements.txt), not from modules/applemusic.
+# OrpheusDL ced62b5 (2026-08-17) dropped insert_gamdl_sys_path: newer cores take
+# gamdl from pip (gamdl>=3.8.5 in their requirements.txt; the release build does
+# not bundle Apple Music). Older cores keep gamdl in modules/applemusic/gamdl and
+# still need the path, e.g. when only the GUI files are put next to them.
+try:
+    from utils.vendor_bootstrap import insert_gamdl_sys_path
+except ImportError:
+    insert_gamdl_sys_path = None
+if insert_gamdl_sys_path is not None:
+    insert_gamdl_sys_path(os.path.join(application_path, 'modules', 'applemusic'))
 
 from utils.utils import (
     find_system_ffmpeg,

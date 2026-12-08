@@ -158,6 +158,12 @@ jobs:
           pip install -r requirements-gui.txt
           pip install pyinstaller
 
+      # The core is not pinned: fail the build, not the user's start, if it no
+      # longer provides a name gui.py imports (hires/core_imports.py).
+      - name: Check the core provides what gui.py imports
+        working-directory: app
+        run: python -m hires.core_imports .
+
       - name: Build with PyInstaller
         working-directory: app
         run: pyinstaller gui.spec --noconfirm
