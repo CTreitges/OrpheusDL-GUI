@@ -57,10 +57,23 @@ class TestRequiredImports:
         src = "try:\n    from utils.x import a\nexcept KeyError:\n    pass\n"
         assert ci.required_core_imports(src) == [("utils.x", "a")]
 
-    def test_broad_except_does_not_make_an_import_optional(self):
-        """gui.py wraps its core patches in 'except Exception': a gone name would switch a patch off silently."""
-        src = "try:\n    from orpheus.music_downloader import Downloader\nexcept Exception as e:\n    print(e)\n"
-        assert ci.required_core_imports(src) == [("orpheus.music_downloader", "Downloader")]
+    def test_try_that_also_does_work_is_checked(self):
+        """Delta review PR #14: gui.py's core-loading try switches downloads off on ImportError."""
+        src = "try:\n    from orpheus.core import Orpheus\n    AVAILABLE = True\nexcept ImportError:\n    AVAILABLE = False\n"
+        assert ci.required_core_imports(src) == [("orpheus.core", "Orpheus")]
+
+    def test_import_only_try_with_broad_handler_is_a_fallback(self):
+        src = "try:\n    from utils.sleep import keep_awake\nexcept Exception:\n    keep_awake = None\n"
+        assert ci.required_core_imports(src) == []
+
+    def test_plain_import_requires_the_module(self):
+        src = "import utils.utils as utils_module\nimport os\n"
+        assert ci.required_core_imports(src) == [("utils.utils", None)]
+
+    def test_real_gui_requires_the_names_of_its_core_loading_block(self):
+        pairs = ci.required_core_imports(GUI_PY.read_text(encoding="utf-8"))
+        assert ("orpheus.music_downloader", "beauty_format_seconds") in pairs
+        assert ("orpheus.core", "MediaIdentification") in pairs
 
     def test_nested_imports_in_functions_count_and_other_packages_do_not(self):
         src = "import os\nfrom hires import y\ndef f():\n    from orpheus.core import Z\n"
@@ -79,8 +92,16 @@ class TestGateAgainstACore:
         app, pkg = make_app(tmp_path, self.GUI, core)
         assert ci.missing_core_imports(app, (pkg,)) == []
 
-    def test_missing_module_is_reported(self, tmp_path):
-        app, pkg = make_app(tmp_path, "from utils.gone import thing\n", "")
+    def test_name_gone_from_a_working_try_block_fails(self, tmp_path):
+        gui = (
+            "try:\n    from utils.vendor_bootstrap import bootstrap_vendor_paths, gone\n"
+            "    READY = True\nexcept ImportError:\n    READY = False\n"
+        )
+        app, pkg = make_app(tmp_path, gui, "def bootstrap_vendor_paths():\n    return []\n")
+        assert ci.missing_core_imports(app, (pkg,)) == [f"{pkg}.vendor_bootstrap.gone"]
+
+    def test_missing_module_is_reported_once(self, tmp_path):
+        app, pkg = make_app(tmp_path, "from utils.gone import a, b\nimport utils.gone\n", "")
         missing = ci.missing_core_imports(app, (pkg,))
         assert len(missing) == 1 and missing[0].startswith(f"{pkg}.gone (ModuleNotFoundError")
 

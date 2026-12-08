@@ -7,8 +7,11 @@ folder after the dependencies are installed, this makes the build fail instead:
 
     python -m hires.core_imports .
 
-Imports inside ``try`` blocks whose handler names ImportError or
-ModuleNotFoundError are optional and skipped; broad handlers do not count.
+An import is optional only in a fallback ``try``: its body holds nothing but
+imports and a handler catches the import error (or Exception), as gui.py does
+for insert_gamdl_sys_path and utils.sleep. A ``try`` that also does work, like
+the block that loads the core (it switches downloads off on ImportError), is
+checked. ``import utils.x`` checks that the module exists.
 """
 
 from __future__ import annotations
@@ -19,36 +22,45 @@ import sys
 from pathlib import Path
 
 CORE_PACKAGES = ("utils", "orpheus")
-# Only a handler that names the import error makes an import optional; a broad
-# "except Exception" around a block would hide a core change (a patch silently off).
-_IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError"}
+_IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
 
 
 def _catches_import_error(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
-        return False
+        return True
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     return any(isinstance(t, ast.Name) and t.id in _IMPORT_ERRORS for t in types)
 
 
+def _is_import_fallback(node: ast.Try) -> bool:
+    """try: <imports only> except ImportError: <fallback> -- an optional import."""
+    return all(isinstance(stmt, (ast.Import, ast.ImportFrom)) for stmt in node.body) and any(
+        _catches_import_error(h) for h in node.handlers
+    )
+
+
 def required_core_imports(gui_source: str, packages=CORE_PACKAGES) -> list[tuple[str, str]]:
-    """(module, name) pairs gui.py imports from the core outside optional try blocks."""
+    """(module, name) pairs gui.py imports from the core outside fallback try blocks.
+
+    name is None for ``import utils.x``: only the module has to exist.
+    """
     tree = ast.parse(gui_source)
     optional = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Try) and any(_catches_import_error(h) for h in node.handlers):
+        if isinstance(node, ast.Try) and _is_import_fallback(node):
             for stmt in node.body:
                 optional.update(id(n) for n in ast.walk(stmt))
     found = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module
-            and node.module.split(".")[0] in packages
-            and id(node) not in optional
-        ):
+        if id(node) in optional:
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in packages:
             found.update((node.module, alias.name) for alias in node.names if alias.name != "*")
-    return sorted(found)
+        elif isinstance(node, ast.Import):
+            found.update(
+                (alias.name, None) for alias in node.names if alias.name.split(".")[0] in packages
+            )
+    return sorted(found, key=lambda pair: (pair[0], pair[1] or ""))
 
 
 def missing_core_imports(app_dir: str | Path, packages=CORE_PACKAGES) -> list[str]:
@@ -57,13 +69,17 @@ def missing_core_imports(app_dir: str | Path, packages=CORE_PACKAGES) -> list[st
     if str(app_dir) not in sys.path:
         sys.path.insert(0, str(app_dir))
     missing = []
+    broken_modules = set()
     for module, name in required_core_imports((app_dir / "gui.py").read_text(encoding="utf-8"), packages):
+        if module in broken_modules:
+            continue
         try:
             mod = importlib.import_module(module)
         except Exception as exc:  # the module itself is gone or broken
+            broken_modules.add(module)
             missing.append(f"{module} ({type(exc).__name__}: {exc})")
             continue
-        if not hasattr(mod, name):
+        if name is not None and not hasattr(mod, name):
             try:
                 importlib.import_module(f"{module}.{name}")  # a submodule, not an attribute
             except Exception:
