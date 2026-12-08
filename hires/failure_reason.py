@@ -57,7 +57,9 @@ def resolve_reason(reason, simplify=None):
             text = simplify(str(exc)) if simplify else str(exc)
             if text and _one_line(text):
                 reason = _one_line(text)
-    _state.reason = None if not reason or reason == GENERIC_REASON else str(reason)
+    # The failed list reads one "NN/NN ❌ name: reason (failed)" line per track.
+    listed = _one_line(reason) if reason else ""
+    _state.reason = None if not listed or listed == GENERIC_REASON else listed
     return reason
 
 
@@ -68,7 +70,11 @@ def install(downloader_cls, simplify=None) -> None:
         return
 
     def _log_track_download_error(self, reason, *args, **kwargs):
-        return original(self, resolve_reason(reason, simplify), *args, **kwargs)
+        try:
+            reason = resolve_reason(reason, simplify)
+        except Exception:
+            _state.reason = None  # a better reason must never stop the error log
+        return original(self, reason, *args, **kwargs)
 
     _log_track_download_error._keeps_failure_reason = True
     downloader_cls._log_track_download_error = _log_track_download_error

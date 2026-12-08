@@ -142,6 +142,26 @@ class TestFailedListReason:
         assert got == {i: reasons[i] for i in range(4)}
         assert sorted(core.error_log) == sorted((f"t{i}", reasons[i]) for i in range(4))
 
+    def test_multi_line_reason_of_the_core_stays_one_list_line(self, core):
+        """Review PR #13: track_info.error with a newline must not split the list line."""
+        fr.reset()
+        core._log_track_download_error(reason="Track unavailable\nregion locked in DE", track_id="t1")
+        assert core.error_log == [("t1", "Track unavailable\nregion locked in DE")]
+        assert str(fr.failed_track_error()) == "Track unavailable region locked in DE"
+
+    def test_failing_simplify_still_writes_the_error_log(self):
+        """Review PR #13: an error while finding the reason must not stop error.txt."""
+        cls = make_core_class()
+
+        def broken_simplify(_text):
+            raise ValueError("simplify broke")
+
+        fr.install(cls, simplify=broken_simplify)
+        d = cls()
+        err = run_like_gui_worker(d, "t1", "ffmpeg failed")
+        assert d.error_log == [("t1", "Download failed")]
+        assert str(err) == "Download failed"
+
     def test_list_line_matches_the_failed_panel_parser(self, core):
         """gui.py prints '01/02 ❌ <name>: <reason> (failed)'; the panel regex reads the reason."""
         import re
