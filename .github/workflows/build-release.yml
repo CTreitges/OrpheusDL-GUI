@@ -27,12 +27,9 @@ permissions:
   contents: write
 
 env:
+  # Current core from the default branch (no pin since gui.py no longer needs
+  # insert_gamdl_sys_path, which OrpheusDL ced62b5 removed on 2026-08-17).
   ORPHEUS_REPO: https://github.com/bascurtiz/OrpheusDL
-  # Pinned: OrpheusDL ced62b5 (2026-08-17, "gamdl helpers removed") dropped
-  # utils.vendor_bootstrap.insert_gamdl_sys_path, which gui.py imports at
-  # startup. Built against a newer core the app dies before its window opens.
-  # d8f339e is the last commit before that, the core the hires.12 build used.
-  ORPHEUS_REF: d8f339e497b414ed60080fff1cdd63a90f46b285
   # SoundCloud from our fork until upstream has the fix: upstream saves Go+
   # tracks as their 30 s preview without an error, and its built-in client id
   # answers 401 without a token (DJ upgrade run, 2026-11-17). Pinned commit =
@@ -99,10 +96,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone "$ORPHEUS_REPO" app
-          git -C app checkout --quiet "$ORPHEUS_REF"
-          # Fail the build, not the user's start: gui.py needs this helper.
-          grep -q "def insert_gamdl_sys_path" app/utils/vendor_bootstrap.py
+          git clone --depth 1 "$ORPHEUS_REPO" app
+          # Which core went into this build, for tracing a broken start.
+          git -C app log -1 --format='OrpheusDL core %H (%cs) %s'
           # GUI files sit alongside orpheus.py. Use cp rather than rsync:
           # Windows runners have Git Bash but no rsync. Drop the GUI checkout's
           # own .git so it cannot clobber app/.git, and any stray virtualenv --
