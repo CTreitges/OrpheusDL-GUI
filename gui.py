@@ -12012,7 +12012,16 @@ def patch_download_file_for_cancellation():
         utils_module.download_file = cancellable_download_file
         print("[Patch] Applied cancellable download_file patch.")
         try:
+            from orpheus import music_downloader as _core_downloader
             from orpheus.music_downloader import Downloader
+            from hires import failure_reason
+            # error.txt and the failed list get the real reason instead of "Download failed"
+            try:
+                failure_reason.install(
+                    Downloader, simplify=getattr(_core_downloader, 'simplify_error_message', None)
+                )
+            except Exception as e:
+                print(f"[Patch Warning] Could not keep download failure reasons: {e}")
             if not hasattr(Downloader, '_original_concurrent_download_tracks'):
                 Downloader._original_concurrent_download_tracks = Downloader._concurrent_download_tracks
 
@@ -12140,6 +12149,7 @@ def patch_download_file_for_cancellation():
                                 return (index, None, Exception("Download cancelled"))
                             if tidal_rpm is not None:
                                 tidal_rpm.acquire()
+                            failure_reason.reset()
                             result = self.download_track(**args, verbose=False)
                             if _download_cancelled:
                                 return (index, None, Exception("Download cancelled"))
@@ -12148,7 +12158,7 @@ def patch_download_file_for_cancellation():
                             elif result == "RATE_LIMITED":
                                 progress_queue.put((index, track_name, "RATE_LIMITED"))
                             elif result is None:
-                                progress_queue.put((index, track_name, Exception("Download failed")))
+                                progress_queue.put((index, track_name, failure_reason.failed_track_error()))
                             else:
                                 progress_queue.put((index, track_name, None))
 
