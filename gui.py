@@ -10361,16 +10361,19 @@ def _copy_to_system_clipboard(text):
     
     try:
         if platform.system() == "Windows":
-            # Use PowerShell's Set-Clipboard for persistent copy
-            # This survives after the application closes
+            # clip.exe takes the text on stdin and the copy survives after the application closes.
+            # The text must never be part of a command line: a command interpreter would run it
+            # as code (security audit O-3).
+            clip = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'clip.exe')
             process = subprocess.Popen(
-                ['powershell', '-command', 'Set-Clipboard', '-Value', text],
+                [clip],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
             )
-            process.communicate(timeout=2)
+            # UTF-16 with a byte order mark: clip.exe then reads Unicode instead of the OEM code page
+            process.communicate(b'\xff\xfe' + text.encode('utf-16-le'), timeout=2)
             return process.returncode == 0
         elif platform.system() == "Darwin":  # macOS
             process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE)
