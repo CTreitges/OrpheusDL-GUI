@@ -883,6 +883,18 @@ def _open_pending_init_ui(app):
         app.after(delay, step)
 
 
+def _init_error_ui(title, message, disable_buttons=False):
+    """Any thread (initialize_orpheus runs in the start thread): leave the error
+    dialog, and disabling Download/Search, for the main thread."""
+    def show():
+        if disable_buttons:
+            for button in (globals().get("download_button"), globals().get("search_button")):
+                if button and button.winfo_exists():
+                    button.configure(state="disabled")
+        show_centered_messagebox(title, message, dialog_type="error")
+    _init_ui_pending.append((100, show))
+
+
 def _install_ffmpeg_on_windows():
     """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
     global _ffmpeg_cache, _ffmpeg_download_fraction
@@ -8691,12 +8703,7 @@ def initialize_orpheus():
 
     if not ORPHEUS_AVAILABLE:
         print("Orpheus library not available. Skipping initialization.")
-        try:
-            if 'app' in globals() and app and app.winfo_exists():
-                app.after(100, lambda: show_centered_messagebox("Initialization Error", "Orpheus library components are missing or failed to load. Core features will be disabled.", dialog_type="error"))
-            if 'download_button' in globals() and download_button and download_button.winfo_exists(): download_button.configure(state="disabled")
-            if 'search_button' in globals() and search_button and search_button.winfo_exists(): search_button.configure(state="disabled")
-        except Exception as gui_e: print(f"Error showing Orpheus unavailable message in GUI: {gui_e}")
+        _init_error_ui("Initialization Error", "Orpheus library components are missing or failed to load. Core features will be disabled.", disable_buttons=True)
         return False
 
     # Use _DATA_DIR for working directory (writable location)
@@ -8705,18 +8712,12 @@ def initialize_orpheus():
     if target_dir is None:
         error_message = "FATAL ERROR: Application data path is not set. Cannot reliably initialize Orpheus. The application may be in an inconsistent state or not launched correctly."
         print(error_message)
-        try:
-            if 'app' in globals() and app and app.winfo_exists():
-                app.after(100, lambda: show_centered_messagebox("Critical Application Error", error_message, dialog_type="error"))
-        except Exception as gui_e: print(f"Error showing critical path error in GUI: {gui_e}")
+        _init_error_ui("Critical Application Error", error_message)
         return False
     elif not os.path.isdir(target_dir):
         error_message = f"FATAL ERROR: Application data path '{target_dir}' is not a valid directory. Cannot initialize Orpheus."
         print(error_message)
-        try:
-            if 'app' in globals() and app and app.winfo_exists():
-                app.after(100, lambda: show_centered_messagebox("Critical Application Error", error_message, dialog_type="error"))
-        except Exception as gui_e: print(f"Error showing critical directory error in GUI: {gui_e}")
+        _init_error_ui("Critical Application Error", error_message)
         return False
     original_cwd = os.getcwd()
     normalized_original_cwd = os.path.normpath(original_cwd)
@@ -8735,11 +8736,8 @@ def initialize_orpheus():
             tb_str_chdir = traceback.format_exc()
             error_message_chdir = f"CRITICAL ERROR: Failed to change CWD to data directory '{target_dir}' needed for Orpheus initialization.\nError: {error_detail}\nFull Traceback:\n{tb_str_chdir}\nOrpheus will likely fail to initialize or function correctly."
             print(error_message_chdir)
-            try:
-                if 'app' in globals() and app and app.winfo_exists():
-                    user_error_msg = f"A critical error occurred while setting up the application's working directory: {e_chdir}. The application might not work correctly. Please check logs or try restarting."
-                    app.after(100, lambda: show_centered_messagebox("Critical Setup Error", user_error_msg, dialog_type="error"))
-            except Exception as gui_e: print(f"Error showing CWD change critical error in GUI: {gui_e}")
+            user_error_msg = f"A critical error occurred while setting up the application's working directory: {e_chdir}. The application might not work correctly. Please check logs or try restarting."
+            _init_error_ui("Critical Setup Error", user_error_msg)
             return False
     global current_settings
     ffmpeg_path_setting = current_settings.get("globals", {}).get("advanced", {}).get("ffmpeg_path", "ffmpeg").strip()
@@ -8782,17 +8780,9 @@ def initialize_orpheus():
             print("Solution: Install at least one download module")
             print("  (e.g., tidal, qobuz, deezer, spotify, etc.)")
             print("="*60 + "\n")
-            try:
-                if 'app' in globals() and app and app.winfo_exists():
-                    app.after(100, lambda: show_centered_messagebox("Initialization Error", 
-                        "No download modules are installed.\n\nPlease install at least one module in the 'modules' folder.", 
-                        dialog_type="error"))
-                if 'download_button' in globals() and download_button and download_button.winfo_exists():
-                    download_button.configure(state="disabled")
-                if 'search_button' in globals() and search_button and search_button.winfo_exists():
-                    search_button.configure(state="disabled")
-            except NameError: pass
-            except Exception as gui_e: print(f"Error showing Orpheus init error in GUI: {gui_e}")
+            _init_error_ui("Initialization Error",
+                           "No download modules are installed.\n\nPlease install at least one module in the 'modules' folder.",
+                           disable_buttons=True)
             return False
         except Exception as e:
             import traceback
@@ -8807,16 +8797,8 @@ def initialize_orpheus():
             print("Traceback:")
             print(tb_str)
             print("="*60 + "\n")
-            try:
-                if 'app' in globals() and app and app.winfo_exists():
-                    user_error_msg_init = f"Failed to start the Orpheus download engine: {e}. Please check your settings and ensure all components are correctly placed. If the problem persists, check the console output for more details."
-                    app.after(100, lambda: show_centered_messagebox("Initialization Error", user_error_msg_init, dialog_type="error"))
-                if 'download_button' in globals() and download_button and download_button.winfo_exists():
-                    download_button.configure(state="disabled")
-                if 'search_button' in globals() and search_button and search_button.winfo_exists():
-                    search_button.configure(state="disabled")
-            except NameError: pass
-            except Exception as gui_e: print(f"Error showing Orpheus init error in GUI: {gui_e}")
+            user_error_msg_init = f"Failed to start the Orpheus download engine: {e}. Please check your settings and ensure all components are correctly placed. If the problem persists, check the console output for more details."
+            _init_error_ui("Initialization Error", user_error_msg_init, disable_buttons=True)
             return False
     return True
 
