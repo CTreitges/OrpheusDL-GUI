@@ -167,7 +167,7 @@ def test_the_windows_clipboard_holds_exactly_the_copied_text(tmp_path):
     except tkinter.TclError as exc:
         pytest.skip(f"no window system: {exc}")
     marker = tmp_path / "was-executed.txt"
-    text = f"Übergröße 🎵 https://example.com/?a=1&b=2; New-Item -ItemType File -Path '{marker}'"
+    text = f"Übergröße 🎵 https://example.com/?a=1&b=2; New-Item -ItemType File -Path '{marker}'\nsecond line"
     try:
         root.withdraw()
         try:
@@ -182,7 +182,8 @@ def test_the_windows_clipboard_holds_exactly_the_copied_text(tmp_path):
 
         assert _copy_function("Windows")(text) is True
 
-        assert root.clipboard_get() == text
+        # Tk may hand the line end back either way; the text itself must be exact.
+        assert root.clipboard_get().replace("\r\n", "\n") == text
         assert not marker.exists()
     finally:
         root.destroy()

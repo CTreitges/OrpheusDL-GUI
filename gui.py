@@ -11904,22 +11904,33 @@ def patch_download_file_for_cancellation():
 
         # A rejected certificate is no passing fault: fail at once. The core's retry policy (10 tries
         # with growing pauses) would hold every file for minutes, and Cancel cannot cut that wait short.
-        import ssl
-        from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
-        from urllib3.util.retry import Retry
+        # In a try of its own: if this fails, the checked download below must still replace the core's.
+        try:
+            import ssl
+            from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
+            from urllib3.util.retry import Retry
+            rejected_certificate = (ssl.SSLCertVerificationError,)
+            try:
+                # urllib3 1.x reports a certificate for the wrong host with an error type of its own
+                from urllib3.util.ssl_match_hostname import CertificateError
+                rejected_certificate += (CertificateError,)
+            except ImportError:
+                pass
 
-        class NoRetryOnRejectedCertificate(Retry):
-            def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
-                if isinstance(error, Urllib3SSLError) and error.args and isinstance(error.args[0], ssl.SSLCertVerificationError):
-                    raise MaxRetryError(_pool, url, error) from error
-                return super().increment(method, url, response, error, _pool, _stacktrace)
+            class NoRetryOnRejectedCertificate(Retry):
+                def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+                    if isinstance(error, Urllib3SSLError) and error.args and isinstance(error.args[0], rejected_certificate):
+                        raise MaxRetryError(_pool, url, error) from error
+                    return super().increment(method, url, response, error, _pool, _stacktrace)
 
-        for adapter in getattr(utils_module.r_session, 'adapters', {}).values():
-            policy = getattr(adapter, 'max_retries', None)
-            if isinstance(policy, Retry):
-                fail_fast = NoRetryOnRejectedCertificate()
-                fail_fast.__dict__.update(policy.__dict__)
-                adapter.max_retries = fail_fast
+            for adapter in getattr(utils_module.r_session, 'adapters', {}).values():
+                policy = getattr(adapter, 'max_retries', None)
+                if isinstance(policy, Retry):
+                    fail_fast = NoRetryOnRejectedCertificate()
+                    fail_fast.__dict__.update(policy.__dict__)
+                    adapter.max_retries = fail_fast
+        except Exception as retry_policy_error:
+            print(f"[Patch] Rejected certificates are still retried: {retry_policy_error}")
 
         def cancellable_download_file(url, file_location, headers={}, enable_progress_bar=False, indent_level=0, artwork_settings=None, skip_if_exists=True):
             global _download_cancelled

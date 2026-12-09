@@ -49,10 +49,8 @@ def _session_like_the_core():
     return session
 
 
-@pytest.fixture
-def download_file(monkeypatch):
-    pytest.importorskip("requests")
-    pytest.importorskip("tqdm")
+def _patched_download_file(monkeypatch, session):
+    """Runs gui.py's real patch on a stand-in ``utils.utils`` with ``session`` and returns the patched function."""
     with open(GUI_PY, encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     patch = next(n for n in tree.body
@@ -60,7 +58,7 @@ def download_file(monkeypatch):
 
     utils_module = types.ModuleType("utils.utils")
     utils_module.download_file = lambda *a, **k: None
-    utils_module.r_session = _session_like_the_core()
+    utils_module.r_session = session
     utils_module.silentremove = os.remove
     package = types.ModuleType("utils")
     package.utils = utils_module
@@ -74,6 +72,18 @@ def download_file(monkeypatch):
     namespace["patch_download_file_for_cancellation"]()
     assert utils_module.download_file.__name__ == "cancellable_download_file"
     return utils_module.download_file
+
+
+@pytest.fixture
+def session():
+    pytest.importorskip("requests")
+    return _session_like_the_core()
+
+
+@pytest.fixture
+def download_file(monkeypatch, session):
+    pytest.importorskip("tqdm")
+    return _patched_download_file(monkeypatch, session)
 
 
 @pytest.fixture
@@ -164,7 +174,8 @@ def test_a_refused_connection_is_still_retried(download_file, tmp_path, monkeypa
     real_connect = socket.socket.connect
 
     def counting_connect(sock, address):
-        attempts.append(address)
+        if address[1] == closed_port:  # other threads of the test run may connect elsewhere
+            attempts.append(address)
         return real_connect(sock, address)
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
@@ -175,6 +186,32 @@ def test_a_refused_connection_is_still_retried(download_file, tmp_path, monkeypa
         download_file(f"https://127.0.0.1:{closed_port}/cover.jpg", str(tmp_path / "cover.jpg"))
 
     assert len(attempts) == 4  # the first try and the three retries of the session
+
+
+def test_retry_policy_gives_up_on_a_rejected_certificate_only(download_file, session):
+    """The policy itself, for the error kinds urllib3 hands it: 2.x names every rejection
+    ``ssl.SSLCertVerificationError``, 1.x reports a certificate for the wrong host as ``CertificateError``."""
+    import ssl
+
+    from urllib3.exceptions import MaxRetryError, SSLError
+    from urllib3.util.ssl_match_hostname import CertificateError
+
+    policy = session.get_adapter("https://download.invalid/").max_retries
+
+    for rejected in (ssl.SSLCertVerificationError("certificate verify failed"), CertificateError("hostname mismatch")):
+        with pytest.raises(MaxRetryError):
+            policy.increment("GET", "/cover.jpg", error=SSLError(rejected))
+    # A broken handshake can pass; it is retried like before.
+    assert policy.increment("GET", "/cover.jpg", error=SSLError(ssl.SSLEOFError("EOF occurred"))).total == 2
+
+
+def test_download_patch_survives_a_session_it_cannot_adjust(monkeypatch):
+    """If the retry policy cannot be changed, the checked download must still replace the core's unchecked one."""
+    pytest.importorskip("tqdm")
+
+    download_file = _patched_download_file(monkeypatch, types.SimpleNamespace(adapters=None))
+
+    assert download_file.__name__ == "cancellable_download_file"
 
 
 # -- Guard: no place in the app's own code switches the certificate check off ----
