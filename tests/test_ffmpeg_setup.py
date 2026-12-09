@@ -336,8 +336,8 @@ def start_check_installs_before_it_warns(source=None) -> bool:
     )
     warn_line = next(
         (node.lineno for node in ast.walk(check)
-         if isinstance(node, ast.Call) and any(
-             isinstance(arg, ast.Name) and arg.id == "_show_ffmpeg_install_message" for arg in node.args)),
+         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)
+         and node.value.id == "_show_ffmpeg_install_message"),
         None,
     )
     return install_line is not None and warn_line is not None and install_line < warn_line
@@ -425,6 +425,91 @@ def load_helper(tmp_path, *, system, frozen, ensure_result, monkeypatch):
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(GUI_PY), "exec"), namespace)
     return namespace, calls
+
+
+class FakeApp:
+    """Tk around app.mainloop(): before it runs, after() fails like the real one
+    when called from another thread ("main thread is not in main loop")."""
+
+    def __init__(self):
+        self.loop_running = False
+        self.calls_before_loop = 0
+        self.scheduled = []
+
+    def after(self, ms, func):
+        if not self.loop_running:
+            self.calls_before_loop += 1
+            raise RuntimeError("main thread is not in main loop")
+        self.scheduled.append(func)
+
+    def run_scheduled(self):
+        while self.scheduled:
+            self.scheduled.pop(0)()
+
+
+def load_start_check(*, found=False, installed=False):
+    """The start check plus, if gui.py has them, the top-level names it hands the dialog through."""
+    app = FakeApp()
+    shown = []
+    namespace = {
+        "app": app,
+        "current_settings": {},
+        "locate_ffmpeg": lambda configured, extra_search_dirs: "ffmpeg.exe" if found else None,
+        "_ffmpeg_search_directories": lambda: [],
+        "_install_ffmpeg_on_windows": lambda: installed,
+        "_show_ffmpeg_install_message": lambda: shown.append("dialog"),
+    }
+    handover = [n for n in _gui_tree().body
+                if (isinstance(n, ast.FunctionDef) and n.name == "_open_pending_ffmpeg_warning")
+                or (isinstance(n, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "_ffmpeg_warning_pending" for t in n.targets))]
+    nodes = handover + [_start_check()]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(GUI_PY), "exec"), namespace)
+    return namespace, app, shown
+
+
+def start_then_poll(namespace, app, polls=1):
+    """The check runs in its thread before the main loop; then update_log_area polls."""
+    namespace["_run_ffmpeg_check_and_show_warning"]()
+    app.loop_running = True
+    hand_over = namespace.get("_open_pending_ffmpeg_warning", lambda app: None)
+    for _ in range(polls):
+        hand_over(app)
+        app.run_scheduled()
+
+
+class TestWarningDialog:
+    """A quick failure (offline, folder read-only) ends the check before the main loop runs."""
+
+    def test_dialog_shows_when_the_check_fails_before_the_main_loop(self):
+        namespace, app, shown = load_start_check()
+        start_then_poll(namespace, app)
+        assert shown == ["dialog"]
+
+    def test_the_check_thread_never_touches_tk(self):
+        namespace, app, _ = load_start_check()
+        namespace["_run_ffmpeg_check_and_show_warning"]()
+        assert app.calls_before_loop == 0 and app.scheduled == []
+
+    def test_dialog_shows_only_once(self):
+        namespace, app, shown = load_start_check()
+        start_then_poll(namespace, app, polls=3)
+        assert shown == ["dialog"]
+
+    @pytest.mark.parametrize("found, installed", [(True, False), (False, True)])
+    def test_no_dialog_when_ffmpeg_is_there(self, found, installed):
+        namespace, app, shown = load_start_check(found=found, installed=installed)
+        start_then_poll(namespace, app)
+        assert shown == []
+
+    def test_log_polling_hands_the_dialog_over(self):
+        poll = next(n for n in _gui_tree().body
+                    if isinstance(n, ast.FunctionDef) and n.name == "update_log_area")
+        assert any(_is_call_to(n, "_open_pending_ffmpeg_warning") for n in ast.walk(poll))
+
+    def test_no_silent_bare_except_in_the_check(self):
+        handlers = [n for n in ast.walk(_start_check()) if isinstance(n, ast.ExceptHandler)]
+        assert all(h.type is not None for h in handlers)
 
 
 class TestGuiWiring:

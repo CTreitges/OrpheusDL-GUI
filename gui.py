@@ -849,6 +849,26 @@ def _show_ffmpeg_download_progress():
     _ffmpeg_bar_shown = None if over else value
 
 
+# The FFmpeg check on start runs in a worker thread that starts before
+# app.mainloop(). Tk may only be touched in the main thread, and app.after()
+# from that thread fails while the main loop does not run yet ("main thread is
+# not in main loop"). So the thread only leaves the dialog here and
+# update_log_area (main thread) schedules it.
+_ffmpeg_warning_pending = None
+
+
+def _open_pending_ffmpeg_warning(app):
+    """Main thread: schedule the FFmpeg dialog the start check left behind, once."""
+    global _ffmpeg_warning_pending
+    show = _ffmpeg_warning_pending
+    if show is None:
+        return
+    _ffmpeg_warning_pending = None
+    # Not called here: the dialog waits for its window (wait_window) and would
+    # hold up the rest of this log update.
+    app.after(0, show)
+
+
 def _install_ffmpeg_on_windows():
     """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
     global _ffmpeg_cache, _ffmpeg_download_fraction
@@ -11053,6 +11073,10 @@ def update_log_area():
             # Said once; the download goes on, the log lines every 25 % remain.
             globals()['_ffmpeg_bar_failed'] = True
             print(f"[FFmpeg] Progress bar not updated: {_bar_error}")
+        try:
+            _open_pending_ffmpeg_warning(app)
+        except Exception as _dialog_error:
+            print(f"[FFmpeg] Could not open the FFmpeg dialog: {_dialog_error}")
         messages_processed = 0
         start_time = time.time()
         if is_searching:
@@ -22215,10 +22239,9 @@ Unnecessary Lossless-to-Lossless""",
                     # instructions below only show when that fails.
                     if _install_ffmpeg_on_windows():
                         return
-                    try:
-                        app.after(1000, _show_ffmpeg_install_message)
-                    except:
-                        pass
+                    # No Tk call from this thread: update_log_area opens it.
+                    global _ffmpeg_warning_pending
+                    _ffmpeg_warning_pending = _show_ffmpeg_install_message
 
             if True: # Keep indentation for the large function block below
                 def _show_ffmpeg_install_message():
