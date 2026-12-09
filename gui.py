@@ -10372,8 +10372,10 @@ def _copy_to_system_clipboard(text):
                 stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
             )
-            # UTF-16 with a byte order mark: clip.exe then reads Unicode instead of the OEM code page
-            process.communicate(b'\xff\xfe' + text.encode('utf-16-le'), timeout=2)
+            # clip.exe stores the bytes as they come: Windows line ends, and UTF-16 with a byte order
+            # mark so that it reads Unicode instead of the OEM code page
+            windows_text = text.replace('\r\n', '\n').replace('\n', '\r\n')
+            process.communicate(b'\xff\xfe' + windows_text.encode('utf-16-le'), timeout=2)
             return process.returncode == 0
         elif platform.system() == "Darwin":  # macOS
             process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE)
@@ -11899,6 +11901,25 @@ def patch_download_file_for_cancellation():
         import utils.utils as utils_module
         if not hasattr(utils_module, '_original_download_file'):
             utils_module._original_download_file = utils_module.download_file
+
+        # A rejected certificate is no passing fault: fail at once. The core's retry policy (10 tries
+        # with growing pauses) would hold every file for minutes, and Cancel cannot cut that wait short.
+        import ssl
+        from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
+        from urllib3.util.retry import Retry
+
+        class NoRetryOnRejectedCertificate(Retry):
+            def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+                if isinstance(error, Urllib3SSLError) and error.args and isinstance(error.args[0], ssl.SSLCertVerificationError):
+                    raise MaxRetryError(_pool, url, error) from error
+                return super().increment(method, url, response, error, _pool, _stacktrace)
+
+        for adapter in getattr(utils_module.r_session, 'adapters', {}).values():
+            policy = getattr(adapter, 'max_retries', None)
+            if isinstance(policy, Retry):
+                fail_fast = NoRetryOnRejectedCertificate()
+                fail_fast.__dict__.update(policy.__dict__)
+                adapter.max_retries = fail_fast
 
         def cancellable_download_file(url, file_location, headers={}, enable_progress_bar=False, indent_level=0, artwork_settings=None, skip_if_exists=True):
             global _download_cancelled

@@ -7,8 +7,8 @@ read the request headers and choose the bytes that were saved.
 
 gui.py cannot be imported in a test (it builds a window), so the real
 ``patch_download_file_for_cancellation`` is executed from the syntax tree. It
-patches a stand-in ``utils.utils`` with a real ``requests`` session and runs
-against a real local HTTPS server with a self-made certificate.
+patches a stand-in ``utils.utils`` whose ``requests`` session retries like the
+core's, and runs against a real local HTTPS server with a self-made certificate.
 """
 
 from __future__ import annotations
@@ -25,9 +25,6 @@ import types
 
 import pytest
 
-requests = pytest.importorskip("requests")
-pytest.importorskip("tqdm")
-
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUI_PY = os.path.join(REPO, "gui.py")
 
@@ -39,8 +36,23 @@ class DownloadCancelledError(Exception):
     pass
 
 
+def _session_like_the_core():
+    """``utils.create_requests_session()`` of the core, with fewer and shorter retries so a failure costs no minutes."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=0.1, status_forcelist=[429, 500, 502, 503, 504])
+    session.mount("http://", HTTPAdapter(max_retries=retries))
+    session.mount("https://", HTTPAdapter(max_retries=retries))
+    return session
+
+
 @pytest.fixture
 def download_file(monkeypatch):
+    pytest.importorskip("requests")
+    pytest.importorskip("tqdm")
     with open(GUI_PY, encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     patch = next(n for n in tree.body
@@ -48,7 +60,7 @@ def download_file(monkeypatch):
 
     utils_module = types.ModuleType("utils.utils")
     utils_module.download_file = lambda *a, **k: None
-    utils_module.r_session = requests.Session()
+    utils_module.r_session = _session_like_the_core()
     utils_module.silentremove = os.remove
     package = types.ModuleType("utils")
     package.utils = utils_module
@@ -76,10 +88,12 @@ def https_server(tmp_path, monkeypatch):
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         pytest.skip(f"openssl cannot make a test certificate here: {exc}")
-    # The developer's own environment must not decide whom the download trusts.
+    # The developer's own environment must not decide whom the download trusts or which way it takes.
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
-    seen = {"requests": 0, "authorization": None}
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    seen = {"connections": 0, "requests": 0, "authorization": None}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -93,7 +107,12 @@ def https_server(tmp_path, monkeypatch):
         def log_message(self, *_args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    class Server(http.server.HTTPServer):
+        def get_request(self):
+            seen["connections"] += 1  # counted before the handshake, so rejected attempts count too
+            return super().get_request()
+
+    server = Server(("127.0.0.1", 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(cert), str(key))
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -107,6 +126,8 @@ def https_server(tmp_path, monkeypatch):
 
 
 def test_download_refuses_a_server_with_an_untrusted_certificate(https_server, download_file, tmp_path):
+    import requests
+
     url, _cert, seen = https_server
     target = tmp_path / "cover.jpg"
 
@@ -114,8 +135,9 @@ def test_download_refuses_a_server_with_an_untrusted_certificate(https_server, d
         download_file(f"{url}/cover.jpg", str(target), headers={"Authorization": SECRET})
 
     assert not target.exists()
-    # The handshake failed, so neither the request nor its headers ever left.
-    assert seen == {"requests": 0, "authorization": None}
+    # The handshake failed, so neither the request nor its headers ever left. One attempt only: a rejected
+    # certificate is not retried, or the core's retry policy would hold every file for minutes.
+    assert seen == {"connections": 1, "requests": 0, "authorization": None}
 
 
 def test_download_still_works_when_the_certificate_is_trusted(https_server, download_file, tmp_path, monkeypatch):
@@ -127,7 +149,32 @@ def test_download_still_works_when_the_certificate_is_trusted(https_server, down
     download_file(f"{url}/cover.jpg", str(target), headers={"Authorization": SECRET})
 
     assert target.read_bytes() == BODY
-    assert seen == {"requests": 1, "authorization": SECRET}
+    assert seen == {"connections": 1, "requests": 1, "authorization": SECRET}
+
+
+def test_a_refused_connection_is_still_retried(download_file, tmp_path, monkeypatch):
+    """Control for the retry policy: only a rejected certificate fails at once."""
+    import requests
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    attempts = []
+    real_connect = socket.socket.connect
+
+    def counting_connect(sock, address):
+        attempts.append(address)
+        return real_connect(sock, address)
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(socket.socket, "connect", counting_connect)
+
+    with pytest.raises(requests.exceptions.ConnectionError):
+        download_file(f"https://127.0.0.1:{closed_port}/cover.jpg", str(tmp_path / "cover.jpg"))
+
+    assert len(attempts) == 4  # the first try and the three retries of the session
 
 
 # -- Guard: no place in the app's own code switches the certificate check off ----
@@ -149,6 +196,11 @@ def _macos_bundle_block(tree, source):
     return None
 
 
+def _is_off(value):
+    """A constant that switches a check off: False or 0, but not None (requests reads None as "the default")."""
+    return isinstance(value, ast.Constant) and isinstance(value.value, (bool, int)) and not value.value
+
+
 def _certificate_check_switches(path):
     """Every place in ``path`` that turns the certificate check off, as "file:line what"."""
     with open(path, encoding="utf-8") as handle:
@@ -161,14 +213,16 @@ def _certificate_check_switches(path):
     for node in ast.walk(tree):
         what = None
         if isinstance(node, ast.keyword) and node.arg in ("verify", "ssl"):
-            if isinstance(node.value, ast.Constant) and node.value.value is False:
-                what = f"{node.arg}=False"
+            if _is_off(node.value):
+                what = f"{node.arg}={node.value.value!r}"
                 node = node.value
         elif isinstance(node, ast.Attribute) and node.attr in ("_create_unverified_context", "CERT_NONE"):
             what = node.attr
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and node.value.value is False:
-            if any(isinstance(t, ast.Attribute) and t.attr == "check_hostname" for t in node.targets):
-                what = "check_hostname = False"
+        elif isinstance(node, ast.Assign) and _is_off(node.value):
+            # session.verify = False switches it off for every request of that session
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and target.attr in ("verify", "check_hostname"):
+                    what = f"{target.attr} = {node.value.value!r}"
         if what and not (skip and skip[0] <= node.lineno <= skip[1]):
             found.append(f"{os.path.relpath(path, REPO)}:{node.lineno} {what}")
     return found

@@ -88,7 +88,6 @@ def windows(tmp_path, monkeypatch):
     "abc; New-Item orpheus-copy-test.txt",
     "$(Remove-Item x) | Out-File y `whoami` \"quoted\" 'single'",
     "Übergröße – 日本語 🎵",
-    "first line\nsecond line",
     "-Value",
 ])
 def test_copy_hands_the_text_to_clip_on_stdin_only(windows, text):
@@ -100,6 +99,15 @@ def test_copy_hands_the_text_to_clip_on_stdin_only(windows, text):
     assert copied[:2] == b"\xff\xfe"  # the mark that makes clip.exe read Unicode instead of the OEM code page
     assert copied[2:].decode("utf-16-le") == text
     assert not windows.powershell_arguments.exists()
+
+
+@posix_only
+@pytest.mark.parametrize("text", ["first line\nsecond line\n", "first line\r\nsecond line\r\n"])
+def test_copied_lines_end_the_windows_way(windows, text):
+    """clip.exe stores the bytes as they come; with bare line feeds, classic Windows text fields show one long line."""
+    assert windows.copy(text) is True
+
+    assert windows.clip_input.read_bytes()[2:].decode("utf-16-le") == "first line\r\nsecond line\r\n"
 
 
 @posix_only
@@ -135,14 +143,17 @@ def test_copy_reports_failure_when_clip_is_missing(tmp_path, monkeypatch):
 
 
 def test_gui_starts_no_powershell():
-    """Guard: gui.py has no use for PowerShell; a new one would bring the command line back."""
+    """Guard: gui.py has no use for PowerShell; a new one would bring the command line back.
+
+    Every text in the code counts, also a command string for ``shell=True`` and the fixed parts of an f-string.
+    """
     with open(GUI_PY, encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     found = [
         f"gui.py:{node.lineno} {node.value!r}"
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        and node.value.strip().lower() in ("powershell", "powershell.exe", "pwsh", "pwsh.exe")
+        and any(name in node.value.lower() for name in ("powershell", "pwsh"))
     ]
 
     assert found == []
