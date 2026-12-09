@@ -858,6 +858,52 @@ def _show_ffmpeg_download_progress():
     _ffmpeg_bar_shown = None if over else value
 
 
+# The FFmpeg check on start runs in a worker thread that starts before
+# app.mainloop(). Tk may only be touched in the main thread, and app.after()
+# from that thread fails while the main loop does not run yet ("main thread is
+# not in main loop"). So the thread only leaves the dialog here and
+# update_log_area (main thread) schedules it.
+_ffmpeg_warning_pending = None
+
+
+def _open_pending_ffmpeg_warning(app):
+    """Main thread: schedule the FFmpeg dialog the start check left behind, once."""
+    global _ffmpeg_warning_pending
+    show = _ffmpeg_warning_pending
+    if show is None:
+        return
+    _ffmpeg_warning_pending = None
+    # Not called here: the dialog waits for its window (wait_window) and would
+    # hold up the rest of this log update.
+    app.after(0, show)
+
+
+# Same for the start of the Orpheus engine (run_async_init, worker thread): it
+# leaves its UI steps (enable the buttons, fill the module dropdowns, show the
+# init error) here as (delay in ms, function), and update_log_area (main
+# thread) schedules them.
+_init_ui_pending = []
+
+
+def _open_pending_init_ui(app):
+    """Main thread: schedule the UI steps the start thread left behind, each once."""
+    while _init_ui_pending:
+        delay, step = _init_ui_pending.pop(0)
+        app.after(delay, step)
+
+
+def _init_error_ui(title, message, disable_buttons=False):
+    """Any thread (initialize_orpheus runs in the start thread): leave the error
+    dialog, and disabling Download/Search, for the main thread."""
+    def show():
+        if disable_buttons:
+            for button in (globals().get("download_button"), globals().get("search_button")):
+                if button and button.winfo_exists():
+                    button.configure(state="disabled")
+        show_centered_messagebox(title, message, dialog_type="error")
+    _init_ui_pending.append((100, show))
+
+
 def _install_ffmpeg_on_windows():
     """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
     global _ffmpeg_cache, _ffmpeg_download_fraction
@@ -8666,12 +8712,7 @@ def initialize_orpheus():
 
     if not ORPHEUS_AVAILABLE:
         print("Orpheus library not available. Skipping initialization.")
-        try:
-            if 'app' in globals() and app and app.winfo_exists():
-                app.after(100, lambda: show_centered_messagebox("Initialization Error", "Orpheus library components are missing or failed to load. Core features will be disabled.", dialog_type="error"))
-            if 'download_button' in globals() and download_button and download_button.winfo_exists(): download_button.configure(state="disabled")
-            if 'search_button' in globals() and search_button and search_button.winfo_exists(): search_button.configure(state="disabled")
-        except Exception as gui_e: print(f"Error showing Orpheus unavailable message in GUI: {gui_e}")
+        _init_error_ui("Initialization Error", "Orpheus library components are missing or failed to load. Core features will be disabled.", disable_buttons=True)
         return False
 
     # Use _DATA_DIR for working directory (writable location)
@@ -8680,18 +8721,12 @@ def initialize_orpheus():
     if target_dir is None:
         error_message = "FATAL ERROR: Application data path is not set. Cannot reliably initialize Orpheus. The application may be in an inconsistent state or not launched correctly."
         print(error_message)
-        try:
-            if 'app' in globals() and app and app.winfo_exists():
-                app.after(100, lambda: show_centered_messagebox("Critical Application Error", error_message, dialog_type="error"))
-        except Exception as gui_e: print(f"Error showing critical path error in GUI: {gui_e}")
+        _init_error_ui("Critical Application Error", error_message)
         return False
     elif not os.path.isdir(target_dir):
         error_message = f"FATAL ERROR: Application data path '{target_dir}' is not a valid directory. Cannot initialize Orpheus."
         print(error_message)
-        try:
-            if 'app' in globals() and app and app.winfo_exists():
-                app.after(100, lambda: show_centered_messagebox("Critical Application Error", error_message, dialog_type="error"))
-        except Exception as gui_e: print(f"Error showing critical directory error in GUI: {gui_e}")
+        _init_error_ui("Critical Application Error", error_message)
         return False
     original_cwd = os.getcwd()
     normalized_original_cwd = os.path.normpath(original_cwd)
@@ -8710,11 +8745,8 @@ def initialize_orpheus():
             tb_str_chdir = traceback.format_exc()
             error_message_chdir = f"CRITICAL ERROR: Failed to change CWD to data directory '{target_dir}' needed for Orpheus initialization.\nError: {error_detail}\nFull Traceback:\n{tb_str_chdir}\nOrpheus will likely fail to initialize or function correctly."
             print(error_message_chdir)
-            try:
-                if 'app' in globals() and app and app.winfo_exists():
-                    user_error_msg = f"A critical error occurred while setting up the application's working directory: {e_chdir}. The application might not work correctly. Please check logs or try restarting."
-                    app.after(100, lambda: show_centered_messagebox("Critical Setup Error", user_error_msg, dialog_type="error"))
-            except Exception as gui_e: print(f"Error showing CWD change critical error in GUI: {gui_e}")
+            user_error_msg = f"A critical error occurred while setting up the application's working directory: {e_chdir}. The application might not work correctly. Please check logs or try restarting."
+            _init_error_ui("Critical Setup Error", user_error_msg)
             return False
     global current_settings
     ffmpeg_path_setting = current_settings.get("globals", {}).get("advanced", {}).get("ffmpeg_path", "ffmpeg").strip()
@@ -8757,17 +8789,9 @@ def initialize_orpheus():
             print("Solution: Install at least one download module")
             print("  (e.g., tidal, qobuz, deezer, spotify, etc.)")
             print("="*60 + "\n")
-            try:
-                if 'app' in globals() and app and app.winfo_exists():
-                    app.after(100, lambda: show_centered_messagebox("Initialization Error", 
-                        "No download modules are installed.\n\nPlease install at least one module in the 'modules' folder.", 
-                        dialog_type="error"))
-                if 'download_button' in globals() and download_button and download_button.winfo_exists():
-                    download_button.configure(state="disabled")
-                if 'search_button' in globals() and search_button and search_button.winfo_exists():
-                    search_button.configure(state="disabled")
-            except NameError: pass
-            except Exception as gui_e: print(f"Error showing Orpheus init error in GUI: {gui_e}")
+            _init_error_ui("Initialization Error",
+                           "No download modules are installed.\n\nPlease install at least one module in the 'modules' folder.",
+                           disable_buttons=True)
             return False
         except Exception as e:
             import traceback
@@ -8782,16 +8806,8 @@ def initialize_orpheus():
             print("Traceback:")
             print(tb_str)
             print("="*60 + "\n")
-            try:
-                if 'app' in globals() and app and app.winfo_exists():
-                    user_error_msg_init = f"Failed to start the Orpheus download engine: {e}. Please check your settings and ensure all components are correctly placed. If the problem persists, check the console output for more details."
-                    app.after(100, lambda: show_centered_messagebox("Initialization Error", user_error_msg_init, dialog_type="error"))
-                if 'download_button' in globals() and download_button and download_button.winfo_exists():
-                    download_button.configure(state="disabled")
-                if 'search_button' in globals() and search_button and search_button.winfo_exists():
-                    search_button.configure(state="disabled")
-            except NameError: pass
-            except Exception as gui_e: print(f"Error showing Orpheus init error in GUI: {gui_e}")
+            user_error_msg_init = f"Failed to start the Orpheus download engine: {e}. Please check your settings and ensure all components are correctly placed. If the problem persists, check the console output for more details."
+            _init_error_ui("Initialization Error", user_error_msg_init, disable_buttons=True)
             return False
     return True
 
@@ -11104,6 +11120,14 @@ def update_log_area():
             # Said once; the download goes on, the log lines every 25 % remain.
             globals()['_ffmpeg_bar_failed'] = True
             print(f"[FFmpeg] Progress bar not updated: {_bar_error}")
+        try:
+            _open_pending_ffmpeg_warning(app)
+        except Exception as _dialog_error:
+            print(f"[FFmpeg] Could not open the FFmpeg dialog: {_dialog_error}")
+        try:
+            _open_pending_init_ui(app)
+        except Exception as _init_ui_error:
+            print(f"[Async Init] Could not update the window after the start: {_init_ui_error}")
         messages_processed = 0
         start_time = time.time()
         if is_searching:
@@ -22308,10 +22332,9 @@ Unnecessary Lossless-to-Lossless""",
                     # instructions below only show when that fails.
                     if _install_ffmpeg_on_windows():
                         return
-                    try:
-                        app.after(1000, _show_ffmpeg_install_message)
-                    except:
-                        pass
+                    # No Tk call from this thread: update_log_area opens it.
+                    global _ffmpeg_warning_pending
+                    _ffmpeg_warning_pending = _show_ffmpeg_install_message
 
             if True: # Keep indentation for the large function block below
                 def _show_ffmpeg_install_message():
@@ -22794,47 +22817,47 @@ Unnecessary Lossless-to-Lossless""",
                     if "search_button" in globals() and search_button and search_button.winfo_exists():
                         search_button.configure(state="normal")
                 
-                if app and app.winfo_exists():
-                    app.after(0, enable_buttons)
-                    
-                    def refresh_dropdowns():
-                        print("[Async Init] Populating module default dropdowns...")
-                        try:
-                            mode_map = {
-                                "lyrics": ModuleModes.lyrics,
-                                "covers": ModuleModes.covers,
-                                "credits": ModuleModes.credits
-                            }
-                            
-                            for field_name, widget in module_default_widgets.items():
-                                target_mode = mode_map.get(field_name)
-                                if not target_mode: continue
-                                
-                                options = ["default"]
-                                if orpheus_instance:
-                                    for m_id, m_info in orpheus_instance.module_settings.items():
-                                        if target_mode in m_info.module_supported_modes:
-                                            options.append(m_info.service_name)
-                                
-                                options = ["default"] + sorted(list(set(options) - {"default"}))
-                                widget.configure(values=options)
-                                
-                                full_key_str = f"module_defaults.{field_name}"
-                                if full_key_str in settings_vars["globals"]:
-                                    var_ref = settings_vars["globals"][full_key_str]
-                                    current_val = var_ref.get()
-                                    found = False
-                                    for opt in options:
-                                        if opt.lower() == current_val.lower():
-                                            var_ref.set(opt)
-                                            found = True
-                                            break
-                                    if not found:
-                                        var_ref.set("default")
-                        except Exception as e_refresh:
-                            print(f"[Async Init] Error refreshing module dropdowns: {e_refresh}")
+                # No Tk call from this thread: update_log_area schedules the steps.
+                _init_ui_pending.append((0, enable_buttons))
 
-                    app.after(100, refresh_dropdowns)
+                def refresh_dropdowns():
+                    print("[Async Init] Populating module default dropdowns...")
+                    try:
+                        mode_map = {
+                            "lyrics": ModuleModes.lyrics,
+                            "covers": ModuleModes.covers,
+                            "credits": ModuleModes.credits
+                        }
+                        
+                        for field_name, widget in module_default_widgets.items():
+                            target_mode = mode_map.get(field_name)
+                            if not target_mode: continue
+                            
+                            options = ["default"]
+                            if orpheus_instance:
+                                for m_id, m_info in orpheus_instance.module_settings.items():
+                                    if target_mode in m_info.module_supported_modes:
+                                        options.append(m_info.service_name)
+                            
+                            options = ["default"] + sorted(list(set(options) - {"default"}))
+                            widget.configure(values=options)
+                            
+                            full_key_str = f"module_defaults.{field_name}"
+                            if full_key_str in settings_vars["globals"]:
+                                var_ref = settings_vars["globals"][full_key_str]
+                                current_val = var_ref.get()
+                                found = False
+                                for opt in options:
+                                    if opt.lower() == current_val.lower():
+                                        var_ref.set(opt)
+                                        found = True
+                                        break
+                                if not found:
+                                    var_ref.set("default")
+                    except Exception as e_refresh:
+                        print(f"[Async Init] Error refreshing module dropdowns: {e_refresh}")
+
+                _init_ui_pending.append((100, refresh_dropdowns))
             else:
                 def show_init_error():
                     print("Disabling Download/Search buttons due to Orpheus initialization failure.")
@@ -22887,8 +22910,7 @@ Unnecessary Lossless-to-Lossless""",
                     dialog.grab_set()
                     dialog.wait_window()
 
-                if app and app.winfo_exists():
-                    app.after(0, show_init_error)
+                _init_ui_pending.append((0, show_init_error))
 
         threading.Thread(target=run_async_init, daemon=True).start()
         
