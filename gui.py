@@ -10351,6 +10351,55 @@ def hide_context_menu(event=None):
         finally: _hide_menu_binding_id = None
     _target_widget = None
 
+def _set_windows_clipboard(text):
+    """
+    Put text on the Windows clipboard with the Windows calls themselves. Returns False if the
+    clipboard cannot be opened (another program holds it).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    # Handles are pointer-sized; without these declarations ctypes cuts them to 32 bits.
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+
+    data = text.encode('utf-16-le') + b'\x00\x00'
+    # Another program may hold the clipboard for a moment (a clipboard manager reading the last copy).
+    import time
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.01)
+    else:
+        return False
+    try:
+        user32.EmptyClipboard()
+        handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+        if not handle:
+            return False
+        target = kernel32.GlobalLock(handle)
+        if not target:
+            kernel32.GlobalFree(handle)
+            return False
+        ctypes.memmove(target, data, len(data))
+        kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(13, handle):  # CF_UNICODETEXT; on success Windows owns the memory
+            kernel32.GlobalFree(handle)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
 def _copy_to_system_clipboard(text):
     """
     Copy text to system clipboard in a persistent way.
@@ -10358,25 +10407,13 @@ def _copy_to_system_clipboard(text):
     """
     if not text:
         return False
-    
+
     try:
         if platform.system() == "Windows":
-            # clip.exe takes the text on stdin and the copy survives after the application closes.
-            # The text must never be part of a command line: a command interpreter would run it
-            # as code (security audit O-3).
-            clip = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'clip.exe')
-            process = subprocess.Popen(
-                [clip],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
-            )
-            # clip.exe stores the bytes as they come: Windows line ends, and UTF-16 with a byte order
-            # mark so that it reads Unicode instead of the OEM code page
-            windows_text = text.replace('\r\n', '\n').replace('\n', '\r\n')
-            process.communicate(b'\xff\xfe' + windows_text.encode('utf-16-le'), timeout=2)
-            return process.returncode == 0
+            # Straight to the Windows clipboard, with Windows line ends. No helper process: a command
+            # interpreter ran the text as code (security audit O-3), and any helper waits for this
+            # window to let go of the clipboard while this thread waits for the helper.
+            return _set_windows_clipboard(text.replace('\r\n', '\n').replace('\n', '\r\n'))
         elif platform.system() == "Darwin":  # macOS
             process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE)
             process.communicate(text.encode('utf-8'), timeout=2)
