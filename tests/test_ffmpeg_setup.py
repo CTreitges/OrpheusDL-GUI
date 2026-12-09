@@ -491,6 +491,19 @@ class TestWarningDialog:
         namespace["_run_ffmpeg_check_and_show_warning"]()
         assert app.calls_before_loop == 0 and app.scheduled == []
 
+    def test_dialog_shows_when_the_check_ends_late(self):
+        """Download attempt ran into a timeout: the log polling ran long before the check ended."""
+        namespace, app, shown = load_start_check()
+        app.loop_running = True
+        hand_over = namespace.get("_open_pending_ffmpeg_warning", lambda app: None)
+        hand_over(app)
+        app.run_scheduled()
+        assert shown == []
+        namespace["_run_ffmpeg_check_and_show_warning"]()
+        hand_over(app)
+        app.run_scheduled()
+        assert shown == ["dialog"]
+
     def test_dialog_shows_only_once(self):
         namespace, app, shown = load_start_check()
         start_then_poll(namespace, app, polls=3)
