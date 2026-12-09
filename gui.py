@@ -869,6 +869,20 @@ def _open_pending_ffmpeg_warning(app):
     app.after(0, show)
 
 
+# Same for the start of the Orpheus engine (run_async_init, worker thread): it
+# leaves its UI steps (enable the buttons, fill the module dropdowns, show the
+# init error) here as (delay in ms, function), and update_log_area (main
+# thread) schedules them.
+_init_ui_pending = []
+
+
+def _open_pending_init_ui(app):
+    """Main thread: schedule the UI steps the start thread left behind, each once."""
+    while _init_ui_pending:
+        delay, step = _init_ui_pending.pop(0)
+        app.after(delay, step)
+
+
 def _install_ffmpeg_on_windows():
     """Fetch ffmpeg into the app folder (frozen Windows app only). True when it is there now."""
     global _ffmpeg_cache, _ffmpeg_download_fraction
@@ -11077,6 +11091,10 @@ def update_log_area():
             _open_pending_ffmpeg_warning(app)
         except Exception as _dialog_error:
             print(f"[FFmpeg] Could not open the FFmpeg dialog: {_dialog_error}")
+        try:
+            _open_pending_init_ui(app)
+        except Exception as _init_ui_error:
+            print(f"[Async Init] Could not update the window after the start: {_init_ui_error}")
         messages_processed = 0
         start_time = time.time()
         if is_searching:
@@ -22724,47 +22742,47 @@ Unnecessary Lossless-to-Lossless""",
                     if "search_button" in globals() and search_button and search_button.winfo_exists():
                         search_button.configure(state="normal")
                 
-                if app and app.winfo_exists():
-                    app.after(0, enable_buttons)
-                    
-                    def refresh_dropdowns():
-                        print("[Async Init] Populating module default dropdowns...")
-                        try:
-                            mode_map = {
-                                "lyrics": ModuleModes.lyrics,
-                                "covers": ModuleModes.covers,
-                                "credits": ModuleModes.credits
-                            }
-                            
-                            for field_name, widget in module_default_widgets.items():
-                                target_mode = mode_map.get(field_name)
-                                if not target_mode: continue
-                                
-                                options = ["default"]
-                                if orpheus_instance:
-                                    for m_id, m_info in orpheus_instance.module_settings.items():
-                                        if target_mode in m_info.module_supported_modes:
-                                            options.append(m_info.service_name)
-                                
-                                options = ["default"] + sorted(list(set(options) - {"default"}))
-                                widget.configure(values=options)
-                                
-                                full_key_str = f"module_defaults.{field_name}"
-                                if full_key_str in settings_vars["globals"]:
-                                    var_ref = settings_vars["globals"][full_key_str]
-                                    current_val = var_ref.get()
-                                    found = False
-                                    for opt in options:
-                                        if opt.lower() == current_val.lower():
-                                            var_ref.set(opt)
-                                            found = True
-                                            break
-                                    if not found:
-                                        var_ref.set("default")
-                        except Exception as e_refresh:
-                            print(f"[Async Init] Error refreshing module dropdowns: {e_refresh}")
+                # No Tk call from this thread: update_log_area schedules the steps.
+                _init_ui_pending.append((0, enable_buttons))
 
-                    app.after(100, refresh_dropdowns)
+                def refresh_dropdowns():
+                    print("[Async Init] Populating module default dropdowns...")
+                    try:
+                        mode_map = {
+                            "lyrics": ModuleModes.lyrics,
+                            "covers": ModuleModes.covers,
+                            "credits": ModuleModes.credits
+                        }
+                        
+                        for field_name, widget in module_default_widgets.items():
+                            target_mode = mode_map.get(field_name)
+                            if not target_mode: continue
+                            
+                            options = ["default"]
+                            if orpheus_instance:
+                                for m_id, m_info in orpheus_instance.module_settings.items():
+                                    if target_mode in m_info.module_supported_modes:
+                                        options.append(m_info.service_name)
+                            
+                            options = ["default"] + sorted(list(set(options) - {"default"}))
+                            widget.configure(values=options)
+                            
+                            full_key_str = f"module_defaults.{field_name}"
+                            if full_key_str in settings_vars["globals"]:
+                                var_ref = settings_vars["globals"][full_key_str]
+                                current_val = var_ref.get()
+                                found = False
+                                for opt in options:
+                                    if opt.lower() == current_val.lower():
+                                        var_ref.set(opt)
+                                        found = True
+                                        break
+                                if not found:
+                                    var_ref.set("default")
+                    except Exception as e_refresh:
+                        print(f"[Async Init] Error refreshing module dropdowns: {e_refresh}")
+
+                _init_ui_pending.append((100, refresh_dropdowns))
             else:
                 def show_init_error():
                     print("Disabling Download/Search buttons due to Orpheus initialization failure.")
@@ -22817,8 +22835,7 @@ Unnecessary Lossless-to-Lossless""",
                     dialog.grab_set()
                     dialog.wait_window()
 
-                if app and app.winfo_exists():
-                    app.after(0, show_init_error)
+                _init_ui_pending.append((0, show_init_error))
 
         threading.Thread(target=run_async_init, daemon=True).start()
         
