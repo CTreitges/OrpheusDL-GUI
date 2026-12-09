@@ -11913,7 +11913,9 @@ def patch_download_file_for_cancellation():
             if directory and not os.path.exists(directory):
                 os.makedirs(directory, exist_ok=True)
 
-            r = utils_module.r_session.get(url, stream=True, headers=headers, verify=False)
+            # The certificate check stays on (requests' default): with verify=False anyone on the
+            # network path could pose as the download server and read the headers (security audit O-1).
+            r = utils_module.r_session.get(url, stream=True, headers=headers)
 
             total = None
             if 'content-length' in r.headers:
