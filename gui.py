@@ -10351,6 +10351,55 @@ def hide_context_menu(event=None):
         finally: _hide_menu_binding_id = None
     _target_widget = None
 
+def _set_windows_clipboard(text):
+    """
+    Put text on the Windows clipboard with the Windows calls themselves. Returns False if the
+    clipboard cannot be opened (another program holds it).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    # Handles are pointer-sized; without these declarations ctypes cuts them to 32 bits.
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+
+    data = text.encode('utf-16-le') + b'\x00\x00'
+    # Another program may hold the clipboard for a moment (a clipboard manager reading the last copy).
+    import time
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.01)
+    else:
+        return False
+    try:
+        user32.EmptyClipboard()
+        handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+        if not handle:
+            return False
+        target = kernel32.GlobalLock(handle)
+        if not target:
+            kernel32.GlobalFree(handle)
+            return False
+        ctypes.memmove(target, data, len(data))
+        kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(13, handle):  # CF_UNICODETEXT; on success Windows owns the memory
+            kernel32.GlobalFree(handle)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
 def _copy_to_system_clipboard(text):
     """
     Copy text to system clipboard in a persistent way.
@@ -10358,20 +10407,13 @@ def _copy_to_system_clipboard(text):
     """
     if not text:
         return False
-    
+
     try:
         if platform.system() == "Windows":
-            # Use PowerShell's Set-Clipboard for persistent copy
-            # This survives after the application closes
-            process = subprocess.Popen(
-                ['powershell', '-command', 'Set-Clipboard', '-Value', text],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
-            )
-            process.communicate(timeout=2)
-            return process.returncode == 0
+            # Straight to the Windows clipboard, with Windows line ends. No helper process: a command
+            # interpreter ran the text as code (security audit O-3), and any helper waits for this
+            # window to let go of the clipboard while this thread waits for the helper.
+            return _set_windows_clipboard(text.replace('\r\n', '\n').replace('\n', '\r\n'))
         elif platform.system() == "Darwin":  # macOS
             process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE)
             process.communicate(text.encode('utf-8'), timeout=2)
@@ -11897,6 +11939,36 @@ def patch_download_file_for_cancellation():
         if not hasattr(utils_module, '_original_download_file'):
             utils_module._original_download_file = utils_module.download_file
 
+        # A rejected certificate is no passing fault: fail at once. The core's retry policy (10 tries
+        # with growing pauses) would hold every file for minutes, and Cancel cannot cut that wait short.
+        # In a try of its own: if this fails, the checked download below must still replace the core's.
+        try:
+            import ssl
+            from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
+            from urllib3.util.retry import Retry
+            rejected_certificate = (ssl.SSLCertVerificationError,)
+            try:
+                # urllib3 1.x reports a certificate for the wrong host with an error type of its own
+                from urllib3.util.ssl_match_hostname import CertificateError
+                rejected_certificate += (CertificateError,)
+            except ImportError:
+                pass
+
+            class NoRetryOnRejectedCertificate(Retry):
+                def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+                    if isinstance(error, Urllib3SSLError) and error.args and isinstance(error.args[0], rejected_certificate):
+                        raise MaxRetryError(_pool, url, error) from error
+                    return super().increment(method, url, response, error, _pool, _stacktrace)
+
+            for adapter in getattr(utils_module.r_session, 'adapters', {}).values():
+                policy = getattr(adapter, 'max_retries', None)
+                if isinstance(policy, Retry):
+                    fail_fast = NoRetryOnRejectedCertificate()
+                    fail_fast.__dict__.update(policy.__dict__)
+                    adapter.max_retries = fail_fast
+        except Exception as retry_policy_error:
+            print(f"[Patch] Rejected certificates are still retried: {retry_policy_error}")
+
         def cancellable_download_file(url, file_location, headers={}, enable_progress_bar=False, indent_level=0, artwork_settings=None, skip_if_exists=True):
             global _download_cancelled
             if _download_cancelled:
@@ -11910,7 +11982,9 @@ def patch_download_file_for_cancellation():
             if directory and not os.path.exists(directory):
                 os.makedirs(directory, exist_ok=True)
 
-            r = utils_module.r_session.get(url, stream=True, headers=headers, verify=False)
+            # The certificate check stays on (requests' default): with verify=False anyone on the
+            # network path could pose as the download server and read the headers (security audit O-1).
+            r = utils_module.r_session.get(url, stream=True, headers=headers)
 
             total = None
             if 'content-length' in r.headers:
