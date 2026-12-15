@@ -214,6 +214,89 @@ def test_download_patch_survives_a_session_it_cannot_adjust(monkeypatch):
     assert download_file.__name__ == "cancellable_download_file"
 
 
+# -- The core really downloads through the checked function (follow-up to O-1) ----
+#
+# The core binds ``download_file`` once, at import: ``from utils.utils import *`` in
+# ``orpheus/music_downloader.py``. Replacing ``utils.utils.download_file`` afterwards does not
+# reach a core that was already imported; it keeps calling the unchecked original.
+
+PLACEHOLDER_CORE = (
+    "from utils.utils import *\n"
+    "\n"
+    "def fetch_cover(url, file_location):\n"
+    "    return download_file(url, file_location)\n"
+)
+
+
+def _run_patch_with_placeholder_core(monkeypatch, tmp_path, core_first):
+    """Runs gui.py's real patch next to a placeholder core and returns that core module."""
+    pytest.importorskip("tqdm")
+    package = tmp_path / "core" / "orpheus"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "music_downloader.py").write_text(PLACEHOLDER_CORE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path / "core"))
+    for name in ("orpheus", "orpheus.music_downloader"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    with open(GUI_PY, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    patch = next(n for n in tree.body
+                 if isinstance(n, ast.FunctionDef) and n.name == "patch_download_file_for_cancellation")
+    utils_module = types.ModuleType("utils.utils")
+
+    def unchecked_download_file(*_args, **_kwargs):
+        return "unchecked"
+
+    utils_module.download_file = unchecked_download_file
+    utils_module.__all__ = ["download_file"]
+    utils_module.r_session = types.SimpleNamespace(adapters=None)
+    utils_package = types.ModuleType("utils")
+    utils_package.utils = utils_module
+    monkeypatch.setitem(sys.modules, "utils", utils_package)
+    monkeypatch.setitem(sys.modules, "utils.utils", utils_module)
+
+    import importlib
+    core = importlib.import_module("orpheus.music_downloader") if core_first else None
+    namespace = {"_download_cancelled": False, "DownloadCancelledError": DownloadCancelledError}
+    exec(compile(ast.Module(body=[patch], type_ignores=[]), GUI_PY, "exec"), namespace)
+    namespace["patch_download_file_for_cancellation"]()
+    return core or importlib.import_module("orpheus.music_downloader")
+
+
+@pytest.mark.parametrize("core_first", [False, True], ids=["patch-then-core", "core-then-patch"])
+def test_the_core_downloads_through_the_checked_function(monkeypatch, tmp_path, core_first):
+    core = _run_patch_with_placeholder_core(monkeypatch, tmp_path, core_first)
+
+    assert core.download_file.__name__ == "cancellable_download_file"
+
+
+def _main_block(tree):
+    return next(n for n in tree.body
+                if isinstance(n, ast.If) and isinstance(n.test, ast.Compare)
+                and isinstance(n.test.left, ast.Name) and n.test.left.id == "__name__")
+
+
+def _first_call_line(node, name):
+    lines = [c.lineno for c in ast.walk(node)
+             if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == name]
+    return min(lines) if lines else None
+
+
+def test_the_app_patches_the_download_before_it_loads_the_core():
+    """Static guard on gui.py: in the start block the patch runs before the core is loaded."""
+    with open(GUI_PY, encoding="utf-8") as handle:
+        main = _main_block(ast.parse(handle.read()))
+
+    patched = _first_call_line(main, "patch_download_file_for_cancellation")
+    core_loaded = [line for line in (_first_call_line(main, "initialize_orpheus"),
+                                     _first_call_line(main, "_import_orpheus_modules")) if line]
+
+    assert patched is not None, "the start block no longer patches the download"
+    assert core_loaded, "the start block no longer loads the core - adjust this guard"
+    assert patched < min(core_loaded), f"patch at gui.py:{patched}, core loaded at gui.py:{min(core_loaded)}"
+
+
 # -- Guard: no place in the app's own code switches the certificate check off ----
 
 OWN_SOURCES = sorted(
