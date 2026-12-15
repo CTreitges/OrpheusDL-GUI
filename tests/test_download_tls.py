@@ -289,7 +289,8 @@ except Exception as exc:
 
 
 def _run_head(url, **env):
-    full_env = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+    full_env = {k: v for k, v in os.environ.items()
+                if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR", "ORPHEUS_TLS_SELFTEST")}
     full_env.update(env)
     return subprocess.run([sys.executable, "-c", HEAD_PROBE, GUI_PY, url], capture_output=True, text=True,
                           timeout=60, env=full_env, cwd=REPO)
