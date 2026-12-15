@@ -236,8 +236,10 @@ def _run_patch_with_placeholder_core(monkeypatch, tmp_path, core_first):
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "music_downloader.py").write_text(PLACEHOLDER_CORE, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path / "core"))
+    # setitem first so teardown restores (or removes) the entry; the placeholder never leaks.
     for name in ("orpheus", "orpheus.music_downloader"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.delitem(sys.modules, name)
 
     with open(GUI_PY, encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
@@ -284,7 +286,12 @@ def _first_call_line(node, name):
 
 
 def test_the_app_patches_the_download_before_it_loads_the_core():
-    """Static guard on gui.py: in the start block the patch runs before the core is loaded."""
+    """Static guard on gui.py: in the start block the patch runs before the core is loaded.
+
+    It sees direct calls of initialize_orpheus and _import_orpheus_modules only, not an
+    ``import orpheus`` or a helper that loads the core; since the patch also replaces the
+    name in an already loaded core, such a slip stays harmless.
+    """
     with open(GUI_PY, encoding="utf-8") as handle:
         main = _main_block(ast.parse(handle.read()))
 
