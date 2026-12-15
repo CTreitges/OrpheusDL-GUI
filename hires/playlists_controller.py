@@ -13,7 +13,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .controllers import TidalBrowserController, UiDispatcher, _describe, run_in_background
-from .models import HiresError, PlaylistRef, QueueItem, TrackRef
+from .models import HiresError, PlaylistRef, QueueItem, SetupRequiredError, TrackRef
 from .playlist_providers import SERVICES, ProviderStatus
 from .quality import HIRES
 
@@ -44,6 +44,7 @@ class PlaylistsController:
         dispatch: Optional[UiDispatcher] = None,
         output_provider: Optional[Callable[[], Optional[str]]] = None,
         quality_provider: Optional[Callable[[], Optional[str]]] = None,
+        download_setup: Optional[Callable[[str], List[str]]] = None,
     ):
         """
         Args:
@@ -52,8 +53,13 @@ class PlaylistsController:
             quality_provider: tier for TIDAL items, hi-res by default -- the
                 suite pins TIDAL to hi-res whatever the global setting says.
                 Other services leave the tier to the GUI.
+            download_setup: service -> labels of the settings it still needs
+                for downloads (hires.download_setup). Queueing is refused while
+                any are missing: the GUI would refuse the item and leave a
+                failed entry.
         """
         self.providers = dict(providers)
+        self.download_setup = download_setup
         self.queue = queue
         self.dispatch = dispatch or UiDispatcher()
         tidal_quality = quality_provider or (lambda: HIRES)
@@ -128,15 +134,24 @@ class PlaylistsController:
         return run_in_background(work, name="hires-playlists-link")
 
     # -- queueing -----------------------------------------------------------
+    def require_download_setup(self, service: str) -> None:
+        """Raise SetupRequiredError while ``service`` lacks download settings."""
+        missing = self.download_setup(service) if self.download_setup else []
+        if missing:
+            raise SetupRequiredError(service, missing)
+
     def enqueue_playlist(self, service: str, playlist: PlaylistRef) -> QueueItem:
         """The whole playlist as one item; OrpheusDL expands it (folder, m3u)."""
+        self.require_download_setup(service)
         return self.browsers[service].enqueue_playlist_as_one(playlist)
 
     def enqueue_many(self, service: str, playlists: Sequence[PlaylistRef]) -> List[QueueItem]:
+        self.require_download_setup(service)
         return self.browsers[service].enqueue_many(playlists)
 
     def enqueue_tracks(
         self, service: str, playlist: PlaylistRef, tracks: Sequence[TrackRef]
     ) -> List[QueueItem]:
         """Some tracks of a playlist, as one group in the queue."""
+        self.require_download_setup(service)
         return self.browsers[service].enqueue_tracks(playlist, tracks)

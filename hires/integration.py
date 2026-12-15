@@ -521,6 +521,16 @@ def make_spotify_source_provider(gui: Any) -> Callable[[], Any]:
     return provider
 
 
+def make_download_setup(gui: Any) -> Callable[[str], List[str]]:
+    """service -> settings it still needs for downloads, read live from the GUI."""
+    from .download_setup import missing_download_settings
+
+    def check(service: str) -> List[str]:
+        return missing_download_settings(getattr(gui, "current_settings", None), service)
+
+    return check
+
+
 def spotify_redirect_uri(gui: Any) -> str:
     """Where the sign-in listens for Spotify's callback.
 
@@ -802,6 +812,8 @@ def setup_tabs(gui: Any, tabview: Any, *, queue_path: Optional[str] = None) -> O
             soundcloud_status_provider=make_soundcloud_status_provider(gui),
             youtube_status_provider=make_youtube_status_provider(gui),
             open_settings=make_open_settings(gui),
+            # A Spotify playlist is not queued without the download settings.
+            download_setup=make_download_setup(gui),
             # "Clear all" must stop the item the runner is downloading.
             stop_active=runtime.stop_active,
         )

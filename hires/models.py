@@ -484,6 +484,20 @@ class AuthRequiredError(HiresError):
     """Raised when a service needs a login the user has not performed yet."""
 
 
+class SetupRequiredError(HiresError):
+    """A service needs settings before it can download; nothing was queued.
+
+    ``service`` names the Settings tab to open, ``missing`` the field labels.
+    """
+
+    def __init__(self, service: str, missing):
+        self.service = service
+        self.missing = list(missing)
+        super().__init__(
+            f"{service} downloads need {', '.join(self.missing)} under Settings → {service}. Nothing was queued."
+        )
+
+
 class SourceUnavailableError(HiresError):
     """Raised when a playlist/track cannot be fetched from a service."""
 

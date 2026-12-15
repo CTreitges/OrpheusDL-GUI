@@ -8,14 +8,14 @@ link field and a track list for queueing only part of a playlist.
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 import customtkinter
 import tkinter
 
 from .gui_panel import PlaylistList, _count_label, _selection_label
 from .help_widget import attach_tooltip
-from .models import FolderRef, PlaylistRef, TrackRef
+from .models import FolderRef, PlaylistRef, SetupRequiredError, TrackRef
 from .playlist_providers import ProviderStatus
 from .playlists_controller import PlaylistsController
 from .ui_style import (
@@ -48,8 +48,16 @@ def track_line(index: int, track: TrackRef) -> str:
 class PlaylistsTab:
     """Pick a service, list or open playlists, queue them whole or in part."""
 
-    def __init__(self, parent, controller: PlaylistsController, service: str = ""):
+    def __init__(
+        self,
+        parent,
+        controller: PlaylistsController,
+        service: str = "",
+        open_settings: Optional[Callable[[str], Any]] = None,
+    ):
         self.controller = controller
+        self.open_settings = open_settings
+        self._settings_for = ""
         self.service = service or (controller.services[0] if controller.services else "TIDAL")
         self.tracks: List[TrackRef] = []
         self.tracks_of: Optional[PlaylistRef] = None
@@ -85,6 +93,9 @@ class PlaylistsTab:
 
         self.status_label = customtkinter.CTkLabel(bar, text="", text_color=SECONDARY_TEXT)
         self.status_label.pack(side="right")
+        # Shown only when queueing needs settings first (SetupRequiredError).
+        self.settings_button = _button(bar, "Open Settings", self._open_missing_settings, width=150)
+        attach_tooltip(self.settings_button, "hires.playlists.open_settings")
 
         # -- link -----------------------------------------------------------
         link = customtkinter.CTkFrame(self.frame, fg_color="transparent")
@@ -318,9 +329,28 @@ class PlaylistsTab:
         return [self.tracks[i] for i in self.track_list.curselection() if i < len(self.tracks)]
 
     # -- queueing -----------------------------------------------------------
+    def _show_setup_needed(self, exc: SetupRequiredError) -> None:
+        """Warn and offer the settings; nothing was queued, so nothing can fail."""
+        self.status_label.configure(text=str(exc), text_color=WARNING)
+        self._settings_for = exc.service
+        if self.open_settings is not None:
+            self.settings_button.configure(text=f"Open Settings → {exc.service}")
+            self.settings_button.pack(side="right", padx=(0, 8), before=self.status_label)
+
+    def _hide_setup_needed(self) -> None:
+        self._settings_for = ""
+        self.settings_button.pack_forget()
+
+    def _open_missing_settings(self) -> None:
+        service = self._settings_for
+        self._hide_setup_needed()
+        if service and self.open_settings is not None:
+            self.open_settings(service)
+
     def enqueue_selected(self) -> None:
         """Queue the ticked playlists, or the highlighted one if none are ticked."""
         checked = self.list.checked
+        self._hide_setup_needed()
         try:
             if checked:
                 items = self.controller.enqueue_many(self.service, checked)
@@ -331,6 +361,9 @@ class PlaylistsTab:
             if playlist is None:
                 return
             self.controller.enqueue_playlist(self.service, playlist)
+        except SetupRequiredError as exc:
+            self._show_setup_needed(exc)
+            return
         except Exception as exc:
             self.status_label.configure(text=str(exc), text_color=ERROR)
             return
@@ -340,8 +373,12 @@ class PlaylistsTab:
         tracks = self.picked_tracks
         if not tracks or self.tracks_of is None:
             return
+        self._hide_setup_needed()
         try:
             items = self.controller.enqueue_tracks(self.service, self.tracks_of, tracks)
+        except SetupRequiredError as exc:
+            self._show_setup_needed(exc)
+            return
         except Exception as exc:
             self.status_label.configure(text=str(exc), text_color=ERROR)
             return
