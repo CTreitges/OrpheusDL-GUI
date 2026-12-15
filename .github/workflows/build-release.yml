@@ -101,6 +101,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      # System packages (apt, brew) come from the runner image's package
+      # sources and are not pinned; ffmpeg is not bundled on macOS/Linux
+      # (gui.spec), so they only serve the build itself.
       - name: Install system dependencies (Linux)
         if: matrix.label == 'linux'
         run: |
@@ -130,7 +133,9 @@ jobs:
           cd app
           # Platform modules the GUI expects. TIDAL needs its submodule
           # (mqa_identifier_python) for MQA detection.
-          # The submodule follows the commit the pinned TIDAL ref records.
+          # mqa_identifier_python is a plain folder at this ref; the submodule
+          # step only matters if a later ref turns it back into a submodule,
+          # which then follows the commit that ref records.
           git clone "$TIDAL_REPO" modules/tidal
           git -C modules/tidal checkout --quiet "$TIDAL_REF"
           git -C modules/tidal submodule update --init --recursive
@@ -182,10 +187,12 @@ jobs:
         working-directory: app
         run: |
           python -m pip install --upgrade pip==26.3.1 setuptools==84.2.1 wheel==0.48.0
-          # requirements.txt belongs to the core and moves with it (#14).
+          # requirements.txt belongs to the core and moves with it (#14): its
+          # packages, and what they pull in, stay unpinned by that decision.
+          # requirements-gui.txt then sets the GUI packages to their pins.
           pip install -r requirements.txt
           pip install -r requirements-gui.txt
-          pip install pyinstaller==6.22.3
+          pip install pyinstaller==6.22.3 -c build-constraints.txt
 
       # The core is not pinned: fail the build, not the user's start, if it no
       # longer provides a name gui.py imports (hires/core_imports.py).

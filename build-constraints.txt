@@ -1,0 +1,7 @@
+# Versions of what PyInstaller pulls in, as in release v2.0.3-hires.17 (audit O-4).
+# Used as pip constraints (-c): only entries a platform needs get installed.
+altgraph==0.17.5
+macholib==1.16.4
+pefile==2024.8.26
+pyinstaller-hooks-contrib==2026.10
+pywin32-ctypes==0.2.3

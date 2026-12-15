@@ -1,5 +1,7 @@
 """Guards on what the release build puts into the app.
 
+Every third-party source is fixed (audit O-4, tests at the end); the core is
+the deliberate exception and its commit is recorded in each package.
 The SoundCloud module comes from our fork at a pinned commit until upstream
 has the fix (Go+ previews saved as tracks, stale client id; see HIRES.md).
 Switching back to an unpinned upstream clone must be a deliberate change, not
@@ -95,9 +97,19 @@ CORE_COMMIT_FILE = "ORPHEUS_CORE_COMMIT.txt"
 SHA = r"[0-9a-f]{40}"
 
 
-def _requirements_gui():
-    with open(os.path.join(REPO, "requirements-gui.txt"), encoding="utf-8") as handle:
+#: Requirement files the build installs. The core's own requirements.txt moves with
+#: the core (#14); every file of this repo must pin each line.
+CORE_REQUIREMENTS = "requirements.txt"
+PINNED_FILES = ("requirements-gui.txt", "build-constraints.txt")
+
+
+def _pinned_file_lines(name):
+    with open(os.path.join(REPO, name), encoding="utf-8") as handle:
         return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+
+
+def _is_exact(spec):
+    return re.fullmatch(r"[A-Za-z0-9_.\[\]-]+==[0-9][0-9A-Za-z.+-]*", spec) is not None
 
 
 def _loose_sources(text):
@@ -105,19 +117,25 @@ def _loose_sources(text):
     loose = []
     for match in re.finditer(r"git clone (?:--[\w-]+(?: \d+)? )*(?P<url>\S+)\s+(?P<dir>\S+)", text):
         directory = match.group("dir")
-        if directory == "app":  # the core, unpinned by decision; checked below
-            continue
+        if directory == "app" and match.group("url") == '"$ORPHEUS_REPO"':
+            continue  # the core, unpinned by decision; its commit is recorded (test below)
         pinned = re.search(rf'git -C {re.escape(directory)} checkout --quiet "\$(\w+)"', text)
         if not (pinned and pinned.group(1) in env):
             loose.append(f"git clone {match.group('url')} -> {directory} (default branch)")
     for match in re.finditer(r"pip install ([^\n]*)", text):
         args = match.group(1).split()
         skip_next = False
-        for arg in args:
+        for position, arg in enumerate(args):
             if skip_next:
                 skip_next = False
                 continue
-            if arg in ("-r", "--target"):
+            if arg in ("-r", "-c"):
+                skip_next = True
+                listed = args[position + 1] if position + 1 < len(args) else ""
+                if arg == "-r" and listed not in (CORE_REQUIREMENTS,) + PINNED_FILES:
+                    loose.append(f"pip: -r {listed} (file not checked by this guard)")
+                continue
+            if arg == "--target":
                 skip_next = True
                 continue
             if arg.startswith("-"):
@@ -127,9 +145,10 @@ def _loose_sources(text):
                 ref = re.search(r"@\$\{(\w+)\}$", arg)
                 if not (re.search(rf"@{SHA}$", arg) or (ref and ref.group(1) in env)):
                     loose.append(f"pip: {arg} (no commit)")
-            elif "==" not in arg:
-                loose.append(f"pip: {arg} (no version)")
-    loose += [f"requirements-gui.txt: {line} (no version)" for line in _requirements_gui() if "==" not in line]
+            elif not _is_exact(arg):
+                loose.append(f"pip: {arg} (no exact version)")
+    for name in PINNED_FILES:
+        loose += [f"{name}: {line} (no exact version)" for line in _pinned_file_lines(name) if not _is_exact(line)]
     for action in sorted(set(re.findall(r"uses: (\S+)", text))):
         if not re.search(rf"@{SHA}$", action):
             loose.append(f"action {action} (tag instead of commit)")
@@ -151,6 +170,9 @@ def test_release_build_guard_sees_unpinned_sources():
         "      - run: |\n"
         "          git clone --depth 1 https://example.invalid/mod modules/mod\n"
         "          pip install pyinstaller\n"
+        "          pip install six==1.*\n"
+        "          pip install -r requirements-extra.txt\n"
+        "          git clone https://example.invalid/fork app\n"
         '          pip install --target vendor/x "git+https://example.invalid/x"\n'
     )
     loose = _loose_sources(text)
@@ -159,6 +181,20 @@ def test_release_build_guard_sees_unpinned_sources():
     assert any("pyinstaller" in item for item in loose)
     assert any("git+https://example.invalid/x" in item for item in loose)
     assert any("actions/checkout@v4" in item for item in loose)
+    assert any("six==1.*" in item for item in loose)
+    assert any("requirements-extra.txt" in item for item in loose)
+    assert any("example.invalid/fork" in item for item in loose)
+
+
+def test_release_build_guard_wants_a_commit_not_a_branch_as_ref():
+    text = (
+        "env:\n"
+        "  MOD_REF: main\n"
+        "jobs:\n"
+        "          git clone https://example.invalid/mod modules/mod\n"
+        '          git -C modules/mod checkout --quiet "$MOD_REF"\n'
+    )
+    assert any("modules/mod" in item for item in _loose_sources(text))
 
 
 def test_release_build_records_the_core_commit_in_every_package():
