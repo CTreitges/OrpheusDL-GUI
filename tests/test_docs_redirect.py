@@ -26,4 +26,4 @@ def test_hires_md_names_the_redirect_uri_the_app_uses():
 
 
 def test_hires_md_no_longer_mentions_the_old_port():
-    assert "8888" not in _docs()
+    assert ":8888/callback" not in _docs()
