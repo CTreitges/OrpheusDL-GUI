@@ -82,3 +82,101 @@ def test_update_script_only_calls_the_new_exe():
     assert 'set "TARGET=%~dp0.."' in text
     for word in ("copy ", "move ", "del ", "rmdir", "xcopy", "robocopy"):
         assert word not in text.lower(), f"the script must not touch files itself ({word.strip()})"
+
+
+# -- Every third-party source of the release build is fixed (security audit O-4) --
+#
+# A module, package or action that is fetched "as it is today" lets whoever
+# controls it (or takes it over) put code into the next release unseen. The core
+# itself stays unpinned on purpose (#14); its resolved commit goes into the
+# package instead, so a broken start can be traced to it.
+
+CORE_COMMIT_FILE = "ORPHEUS_CORE_COMMIT.txt"
+SHA = r"[0-9a-f]{40}"
+
+
+def _requirements_gui():
+    with open(os.path.join(REPO, "requirements-gui.txt"), encoding="utf-8") as handle:
+        return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
+
+
+def _loose_sources(text):
+    env = dict(re.findall(rf"^\s+([A-Z_]+_REF): ({SHA})\s*$", text, re.M))
+    loose = []
+    for match in re.finditer(r"git clone (?:--[\w-]+(?: \d+)? )*(?P<url>\S+)\s+(?P<dir>\S+)", text):
+        directory = match.group("dir")
+        if directory == "app":  # the core, unpinned by decision; checked below
+            continue
+        pinned = re.search(rf'git -C {re.escape(directory)} checkout --quiet "\$(\w+)"', text)
+        if not (pinned and pinned.group(1) in env):
+            loose.append(f"git clone {match.group('url')} -> {directory} (default branch)")
+    for match in re.finditer(r"pip install ([^\n]*)", text):
+        args = match.group(1).split()
+        skip_next = False
+        for arg in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in ("-r", "--target"):
+                skip_next = True
+                continue
+            if arg.startswith("-"):
+                continue
+            arg = arg.strip("\"'")
+            if arg.startswith("git+"):
+                ref = re.search(r"@\$\{(\w+)\}$", arg)
+                if not (re.search(rf"@{SHA}$", arg) or (ref and ref.group(1) in env)):
+                    loose.append(f"pip: {arg} (no commit)")
+            elif "==" not in arg:
+                loose.append(f"pip: {arg} (no version)")
+    loose += [f"requirements-gui.txt: {line} (no version)" for line in _requirements_gui() if "==" not in line]
+    for action in sorted(set(re.findall(r"uses: (\S+)", text))):
+        if not re.search(rf"@{SHA}$", action):
+            loose.append(f"action {action} (tag instead of commit)")
+    return loose
+
+
+def test_o1_release_build_legt_jede_fremdquelle_fest():
+    """Release build: every module, package and action at a fixed commit or version (audit O-4)."""
+    loose = _loose_sources(_workflow())
+
+    assert not loose, "unpinned sources in the release build:\n  - " + "\n  - ".join(sorted(set(loose)))
+
+
+def test_release_build_guard_sees_unpinned_sources():
+    """The guard itself: a clone, a package and an action without a fixed state are reported."""
+    text = (
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - run: |\n"
+        "          git clone --depth 1 https://example.invalid/mod modules/mod\n"
+        "          pip install pyinstaller\n"
+        '          pip install --target vendor/x "git+https://example.invalid/x"\n'
+    )
+    loose = _loose_sources(text)
+
+    assert any("modules/mod" in item for item in loose)
+    assert any("pyinstaller" in item for item in loose)
+    assert any("git+https://example.invalid/x" in item for item in loose)
+    assert any("actions/checkout@v4" in item for item in loose)
+
+
+def test_release_build_records_the_core_commit_in_every_package():
+    text = _workflow()
+    assert re.search(rf"git -C app rev-parse HEAD > app/{CORE_COMMIT_FILE}", text)
+    assert f"cp {CORE_COMMIT_FILE} dist/" in text
+    assert f"cp {CORE_COMMIT_FILE} dist-second/" in text
+
+
+def test_release_build_writes_to_the_repo_only_in_the_release_job():
+    text = _workflow()
+    assert re.search(r"^permissions:\n  contents: read\n", text, re.M), "top level must be read-only"
+    release = text[text.index("\n  release:\n"):]
+    assert re.search(r"\n    permissions:\n      contents: write\n", release)
+    assert text.count("contents: write") == 1
+
+
+def test_release_build_checkout_keeps_no_token():
+    text = _workflow()
+    checkouts = len(re.findall(r"uses: actions/checkout@", text))
+    assert checkouts and text.count("persist-credentials: false") == checkouts
