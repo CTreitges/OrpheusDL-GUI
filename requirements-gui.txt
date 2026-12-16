@@ -1,7 +1,7 @@
-CTkToolTip
-customtkinter
-tkinterdnd2
-packaging
-pywinstyles
-pystray
-six
+CTkToolTip==0.9
+customtkinter==6.0.0
+tkinterdnd2==0.7.0
+packaging==26.4
+pywinstyles==1.8
+pystray==0.19.5
+six==1.17.0
