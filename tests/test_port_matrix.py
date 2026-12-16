@@ -369,3 +369,31 @@ def test_port_controller_takes_download_setup(tmp_path):
     controller = PortController({}, QueueStore(str(tmp_path / "q.json")),
                                 spotify_source_provider=lambda: None, download_setup=check)
     assert controller.download_setup is check
+
+
+def _without_spotify_setup(tmp_path):
+    controller, queue, services = make_controller(tmp_path)
+    controller.download_setup = lambda service: ["Username"] if service == "Spotify" else []
+    controller.set_direction("TIDAL", "Spotify")
+    return controller, queue, services
+
+
+def test_port_and_queue_to_spotify_refuses_before_porting(tmp_path):
+    controller, queue, services = _without_spotify_setup(tmp_path)
+    done, errors = [], []
+    controller.convert_and_queue("https://example/playlist", lambda *_a: None,
+                                 lambda r, i: done.append(r), errors.append).join(5)
+    assert done == [] and len(errors) == 1 and "Username" in errors[0]
+    assert "get_playlist_tracks" not in services["TIDAL"].calls, "no port run that cannot be queued"
+    assert queue.list() == []
+
+
+def test_porting_checked_playlists_to_spotify_queues_nothing(tmp_path):
+    # Ticked playlists go through convert_many, not _enqueue_new.
+    controller, queue, services = _without_spotify_setup(tmp_path)
+    done, errors = [], []
+    controller.convert_many([PlaylistRef(id="a", name="A"), PlaylistRef(id="b", name="B")],
+                            lambda *_a: None, lambda *_a: None, done.append, errors.append).join(5)
+    assert done == [] and len(errors) == 1 and "Username" in errors[0]
+    assert "get_playlist_tracks" not in services["TIDAL"].calls
+    assert queue.list() == []
