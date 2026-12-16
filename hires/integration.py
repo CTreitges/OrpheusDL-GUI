@@ -295,6 +295,17 @@ class HiresRuntime:
             self._log("[Hi-Res] _start_single_download missing - cannot run queue.")
             return
 
+        # gui.py refuses a Spotify link without the download settings and shows
+        # a warning box each time. Fail such an item once, before starting it,
+        # instead of letting retries pop that box again (restored queue, port).
+        if "spotify.com" in (item.url or ""):
+            from .download_setup import missing_download_settings
+
+            missing = missing_download_settings(getattr(self.gui, "current_settings", None), "Spotify")
+            if missing:
+                self.queue.mark_failed(item.id, f"Settings → Spotify: {', '.join(missing)} missing")
+                return
+
         output_path = item.output_path or self.default_output_path()
         if output_path:
             try:

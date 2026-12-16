@@ -795,6 +795,7 @@ def build_tabs(
         dispatch=dispatch,
         output_provider=output_provider,
         matcher_factory=matcher_factory,
+        download_setup=download_setup,
     )
 
     tabs: Dict[str, Any] = {}

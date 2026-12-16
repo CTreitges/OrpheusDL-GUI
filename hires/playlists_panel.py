@@ -186,6 +186,7 @@ class PlaylistsTab:
             "or paste a playlist link above."
         )
         self.status_label.configure(text="", text_color=SECONDARY_TEXT)
+        self._hide_setup_needed()
         self.download_button.configure(state="disabled", text="⬇  Add to queue")
         self.hint_label.configure(text="")
         self.controller.read_status(service, self._on_status)

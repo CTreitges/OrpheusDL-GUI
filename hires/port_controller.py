@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .controllers import SpotifyImportController, UiDispatcher, _describe, run_in_background
 from .converter import PlaylistConverter
 from .matcher import TrackMatcher
-from .models import ConversionReport, FolderRef, HiresError, PlaylistRef, QueueItem, flat_root
+from .models import ConversionReport, FolderRef, HiresError, PlaylistRef, QueueItem, SetupRequiredError, flat_root
 from .playlist_providers import SERVICES, TARGET_QUALITY, ProviderStatus, port_directions
 from .playlists_controller import provider_status
 
@@ -42,6 +42,7 @@ class PortController(SpotifyImportController):
         matcher_factory: Optional[MatcherFactory] = None,
         open_url: Optional[Callable[[str], Any]] = None,
         wait_for_code: Optional[Callable[..., str]] = None,
+        download_setup: Optional[Callable[[str], List[str]]] = None,
     ):
         """
         Args:
@@ -52,6 +53,9 @@ class PortController(SpotifyImportController):
                 whatever direction is selected.
             matcher_factory: ``(target_provider, target_name) -> matcher``;
                 injectable for tests.
+            download_setup: service -> labels of the settings it still needs
+                for downloads (hires.download_setup). Nothing is queued for a
+                target that lacks them.
         """
         super().__init__(
             spotify_source_provider,
@@ -64,6 +68,7 @@ class PortController(SpotifyImportController):
         )
         self.providers = dict(providers)
         self.matcher_factory = matcher_factory or _default_matcher
+        self.download_setup = download_setup
         #: (report, source ids already queued from it) -- the latest report only.
         self._queued: Optional[Tuple[ConversionReport, set]] = None
         self.source_service = "Spotify"
@@ -168,6 +173,9 @@ class PortController(SpotifyImportController):
         queued -- and downloaded -- a second time with the reviewed ones.
         Same playlist, same start time: the remainder joins the same group.
         """
+        missing = self.download_setup(report.target_service) if self.download_setup else []
+        if missing:
+            raise SetupRequiredError(report.target_service, missing)
         if self._queued is None or self._queued[0] is not report:
             self._queued = (report, set())
         done = self._queued[1]

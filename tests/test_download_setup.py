@@ -119,6 +119,7 @@ def test_playlists_tab_offers_the_settings_instead_of_queueing(window, tmp_path)
     """FakeGui has the Spotify client id and secret, but no username."""
     _view, result = assemble(window, tmp_path)
     tab, queue = result["tabs"]["playlists"], result["queue"]
+    assert tab.open_settings is not None, "setup_tabs passes the Settings opener on"
     opened = []
     tab.open_settings = opened.append
     fake = FakeService("Spotify")
@@ -140,3 +141,21 @@ def test_playlists_tab_offers_the_settings_instead_of_queueing(window, tmp_path)
 
     assert opened == ["Spotify"]
     assert tab.settings_button.winfo_manager() == ""
+
+
+def test_switching_service_hides_the_settings_button(window, tmp_path):  # noqa: F811
+    _view, result = assemble(window, tmp_path)
+    tab = result["tabs"]["playlists"]
+    fake = FakeService("Spotify")
+    tab.controller.providers["Spotify"] = lambda: fake
+    tab.set_service("Spotify")
+    tab.list.set_playlists([PLAYLIST])
+    tab.list.selected = PLAYLIST
+    tab.enqueue_selected()
+    window.update()
+    assert tab.settings_button.winfo_manager() == "pack"
+
+    tab.set_service("TIDAL")
+    window.update()
+
+    assert tab.settings_button.winfo_manager() == "", "a warning for Spotify must not stay under TIDAL"

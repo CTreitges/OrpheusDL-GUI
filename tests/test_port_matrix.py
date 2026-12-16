@@ -341,3 +341,31 @@ def test_port_link_row_helper_puts_the_link_on_top_once():
     assert [p.id for p in root.playlists] == ["b", "a"] and root.folders == mine.folders
     assert with_linked_playlist(root, linked) is root
     assert [p.id for p in with_linked_playlist(None, linked).playlists] == ["b"]
+
+
+def test_port_to_spotify_without_download_settings_queues_nothing(tmp_path):
+    # Todo 01a26b3e-a323: every queued item would end as a failed entry.
+    from hires.models import SetupRequiredError
+
+    controller, queue, _ = make_controller(tmp_path)
+    controller.download_setup = lambda service: ["Username"] if service == "Spotify" else []
+    controller.set_direction("TIDAL", "Spotify")
+    done, errors = convert(controller)
+    assert errors == [] and len(done) == 1
+
+    with pytest.raises(SetupRequiredError, match="Username"):
+        controller.enqueue_confident_only(done[0])
+    with pytest.raises(SetupRequiredError):
+        controller.apply_review_and_enqueue({}, report=done[0])
+    assert queue.list() == []
+
+    controller.set_direction("Spotify", "TIDAL")  # target TIDAL needs nothing
+    done, _ = convert(controller)
+    assert len(controller.enqueue_confident_only(done[0])) == 3
+
+
+def test_port_controller_takes_download_setup(tmp_path):
+    check = lambda service: []  # noqa: E731
+    controller = PortController({}, QueueStore(str(tmp_path / "q.json")),
+                                spotify_source_provider=lambda: None, download_setup=check)
+    assert controller.download_setup is check
