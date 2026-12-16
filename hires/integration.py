@@ -295,6 +295,17 @@ class HiresRuntime:
             self._log("[Hi-Res] _start_single_download missing - cannot run queue.")
             return
 
+        # gui.py refuses a Spotify link without the download settings and shows
+        # a warning box each time. Fail such an item once, before starting it,
+        # instead of letting retries pop that box again (restored queue, port).
+        if "spotify.com" in (item.url or ""):
+            from .download_setup import missing_download_settings
+
+            missing = missing_download_settings(getattr(self.gui, "current_settings", None), "Spotify")
+            if missing:
+                self.queue.mark_failed(item.id, f"Settings → Spotify: {', '.join(missing)} missing")
+                return
+
         output_path = item.output_path or self.default_output_path()
         if output_path:
             try:
@@ -519,6 +530,16 @@ def make_spotify_source_provider(gui: Any) -> Callable[[], Any]:
         )
 
     return provider
+
+
+def make_download_setup(gui: Any) -> Callable[[str], List[str]]:
+    """service -> settings it still needs for downloads, read live from the GUI."""
+    from .download_setup import missing_download_settings
+
+    def check(service: str) -> List[str]:
+        return missing_download_settings(getattr(gui, "current_settings", None), service)
+
+    return check
 
 
 def spotify_redirect_uri(gui: Any) -> str:
@@ -802,6 +823,8 @@ def setup_tabs(gui: Any, tabview: Any, *, queue_path: Optional[str] = None) -> O
             soundcloud_status_provider=make_soundcloud_status_provider(gui),
             youtube_status_provider=make_youtube_status_provider(gui),
             open_settings=make_open_settings(gui),
+            # A Spotify playlist is not queued without the download settings.
+            download_setup=make_download_setup(gui),
             # "Clear all" must stop the item the runner is downloading.
             stop_active=runtime.stop_active,
         )

@@ -356,6 +356,33 @@ class TestDispatch:
         assert item.status == QueueStatus.FAILED.value
         assert item.attempts == 2  # stopped instead of spinning forever
 
+    def test_spotify_item_without_download_settings_fails_once_without_start(self, queue):
+        # FakeGui has client id/secret but no username: gui.py would refuse
+        # with a warning box on every retry (todo 01a26b3e-a323).
+        gui = FakeGui()
+        runtime = make_runtime(gui, queue)
+        queue.add(QueueItem(url="https://open.spotify.com/track/abc", max_attempts=3))
+
+        for _ in range(3):
+            runtime._pump()
+
+        item = queue.list()[0]
+        assert gui.calls == []  # no start, so no warning box
+        assert item.status == QueueStatus.FAILED.value
+        assert item.attempts == 1  # failed once, not re-queued
+        assert "Settings → Spotify" in item.error and "Username" in item.error
+        assert runtime._active_id is None
+
+    def test_spotify_item_with_download_settings_starts(self, queue):
+        gui = FakeGui()
+        gui.current_settings["credentials"]["Spotify"]["username"] = "me"
+        runtime = make_runtime(gui, queue)
+        queue.add(QueueItem(url="https://open.spotify.com/track/abc"))
+
+        runtime._pump()
+
+        assert len(gui.calls) == 1
+
 
 # ---------------------------------------------------------------------------
 # Completion
