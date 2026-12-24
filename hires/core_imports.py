@@ -14,7 +14,8 @@ the block that loads the core (it switches downloads off on ImportError), is
 checked. ``import utils.x`` checks that the module exists.
 
 It also checks the names hires/existing_files.py wraps: without them the app
-would delete tracks before it has the new file.
+would delete tracks before it has the new file. And it checks that the core
+reads every setting of the app (hires/settings_check.py).
 """
 
 from __future__ import annotations
@@ -106,15 +107,26 @@ def missing_protection() -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    from hires.settings_check import unread_settings
+
     app_dir = argv[1] if len(argv) > 1 else "."
     missing = missing_core_imports(app_dir) + missing_protection()
+    try:
+        unread = unread_settings(app_dir)
+    except (OSError, SyntaxError, ValueError) as exc:  # a file of the core is gone or broken
+        unread = [f"no setting was checked ({type(exc).__name__}: {exc})"]
     count = len(required_core_imports((Path(app_dir) / "gui.py").read_text(encoding="utf-8")))
-    if missing:
-        print("The app needs names the OrpheusDL core no longer provides:")
-        for entry in missing:
-            print(f"  - {entry}")
+    for title, entries in (
+        ("The app needs names the OrpheusDL core no longer provides:", missing),
+        ("The app shows settings that would have no effect with this OrpheusDL core (hires/settings_check.py):", unread),
+    ):
+        if entries:
+            print(title)
+            for entry in entries:
+                print(f"  - {entry}")
+    if missing or unread:
         return 1
-    print(f"OrpheusDL core provides all {count} names gui.py imports")
+    print(f"OrpheusDL core provides all {count} names gui.py imports and reads all settings of the app")
     return 0
 
 
