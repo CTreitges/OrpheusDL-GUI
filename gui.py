@@ -13405,14 +13405,9 @@ def _start_single_download(url_to_download, output_path_final, search_result_dat
     # Spotify (Librespot): needs Spotify Developer credentials + username.
     # Account-suspension warning is shown since downloading from Spotify carries risk.
     if "spotify.com" in url_to_download:
-        spotify_creds = (current_settings.get("credentials") or {}).get("Spotify") or {}
-        missing = []
-        if not (spotify_creds.get("username") or "").strip():
-            missing.append("Username")
-        if not (spotify_creds.get("client_id") or "").strip():
-            missing.append("Client ID")
-        if not (spotify_creds.get("client_secret") or "").strip():
-            missing.append("Client Secret")
+        # Same table the Playlists tab checks before it queues (hires/download_setup.py).
+        from hires.download_setup import missing_download_settings
+        missing = missing_download_settings(current_settings, "Spotify")
         if missing:
             show_centered_messagebox(
                 "Spotify credentials required",
