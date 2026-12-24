@@ -49,9 +49,9 @@ def core_folder(tmp_path_factory):
     return folder
 
 
-def _run(core_folder, work, mode):
+def _run(*args, script="existing_files_run.py"):
     done = subprocess.run(
-        [sys.executable, "-X", "utf8", str(REPO / "tests" / "existing_files_run.py"), str(core_folder), str(work), mode],
+        [sys.executable, "-X", "utf8", str(REPO / "tests" / script), *map(str, args)],
         capture_output=True, text=True, encoding="utf-8", timeout=180,
     )
     assert done.returncode == 0, done.stdout[-1500:] + done.stderr[-3000:]
@@ -112,6 +112,31 @@ def test_the_message_names_the_status_but_not_the_address(protected):
     """The address can hold a token."""
     output = protected["not_found"]["output"]
     assert "status 404" in output and "127.0.0.1" not in output and "/missing" not in output
+
+
+def _starts(core_folder, folder, mode):
+    shutil.copytree(core_folder, folder / "app", ignore=shutil.ignore_patterns(".git"))
+    return _run(folder / "app", mode, script="existing_files_starts.py")
+
+
+@pytest.fixture(scope="module")
+def starts(core_folder, tmp_path_factory):
+    return _starts(core_folder, tmp_path_factory.mktemp("starts"), "with")
+
+
+@pytest.mark.parametrize("name, on", [("on", True), ("off", False), ("fresh", False)])
+def test_the_switch_survives_restarts(starts, name, on):
+    """The core writes settings.json anew at every start, without the key of the app."""
+    assert starts[name] == [{"shown": on, "skip": on, "note": False}] * len(starts[name])
+
+
+def test_a_switch_that_is_gone_means_skip_and_says_so(starts):
+    assert starts["gone"] == [{"shown": False, "skip": True, "note": True}]
+
+
+def test_without_the_protection_the_switch_is_lost_at_the_second_start(core_folder, tmp_path):
+    states = _starts(core_folder, tmp_path, "without")["on"]
+    assert [state["shown"] for state in states] == [True, False, False]
 
 
 # -- Without the core --------------------------------------------------------
@@ -301,7 +326,54 @@ def test_the_switch_counts_wherever_it_is_and_its_absence_means_skip(settings, s
     assert existing_files.skip_existing(settings) is skip
 
 
+def test_a_filled_in_default_does_not_count_as_the_users_choice():
+    downloader = {"general": {}, "advanced": {"ignore_existing_files": False}}
+    assert existing_files.apply_switch(downloader, {"advanced": {}})
+    assert existing_files.skip_existing(downloader)
+    assert existing_files.apply_switch(downloader, {"general": {"ignore_existing_files": False}}) == ""
+    assert not existing_files.skip_existing(downloader)
+
+
+def _fake_orpheus(path, writes):
+    class Orpheus:
+        settings_location = str(path)
+
+        def update_module_storage(self):
+            path.write_text(writes, encoding="utf-8")
+
+    existing_files.keep_switch(Orpheus)
+    return Orpheus()
+
+
+def test_keeping_the_switch_changes_nothing_else(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"global": {"advanced": {"ignore_existing_files": true}}}', encoding="utf-8")
+    new = {"global": {"general": {"a": 1, "ignore_existing_files": False}, "advanced": {"debug_mode": False}}, "modules": {"x": {"k": "ä"}}}
+    _fake_orpheus(path, json.dumps(new)).update_module_storage()
+    new["global"]["advanced"]["ignore_existing_files"] = True
+    assert json.loads(path.read_text(encoding="utf-8")) == new
+    assert [p.name for p in tmp_path.iterdir()] == ["settings.json"]
+
+
+@pytest.mark.parametrize("before, after", [("not json", "{}"), ("{}", "{}"), (None, "{}"), ('{"global": {"advanced": {"ignore_existing_files": true}}}', "broken")])
+def test_an_unreadable_settings_file_does_not_stop_the_start(tmp_path, before, after):
+    path = tmp_path / "settings.json"
+    if before is not None:
+        path.write_text(before, encoding="utf-8")
+    _fake_orpheus(path, after).update_module_storage()
+    assert path.read_text(encoding="utf-8") == after
+
+
 # -- Wiring ------------------------------------------------------------------
+
+
+def test_gui_keeps_the_switch_wherever_it_starts_the_core():
+    source = (REPO / "gui.py").read_text(encoding="utf-8")
+    assert source.index("existing_files.keep_switch(_Orpheus)") < source.index("        Orpheus = _Orpheus\n")
+    assert source.index("existing_files.keep_switch(Orpheus)") < source.index("orpheus_subprocess = Orpheus()")
+    merged = source.index("downloader_settings[section_key] = fresh_section if fresh_section else default_section")
+    applied = source.index("existing_files.apply_switch(downloader_settings, fresh_global_settings)")
+    assert merged < applied < source.index(" Downloader(settings=")
 
 
 def test_gui_installs_the_protection_before_every_download():
@@ -350,6 +422,9 @@ def test_core_imports_reports_missing_protection(tmp_path, monkeypatch, capsys):
     fake = types.SimpleNamespace(Downloader=type("Downloader", (), {}), shutil=shutil)
     monkeypatch.setitem(sys.modules, "orpheus", types.SimpleNamespace(music_downloader=fake))
     monkeypatch.setitem(sys.modules, "orpheus.music_downloader", fake)
+    monkeypatch.setitem(sys.modules, "orpheus.core", types.SimpleNamespace(Orpheus=type("Orpheus", (), {})))
     monkeypatch.setattr(sys, "path", list(sys.path))
     assert core_imports.main(["core_imports", str(tmp_path)]) == 1
-    assert "orpheus.music_downloader: Downloader._prepare_track_download_path" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "orpheus.music_downloader: Downloader._prepare_track_download_path" in output
+    assert "orpheus.core: Orpheus.update_module_storage" in output

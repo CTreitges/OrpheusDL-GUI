@@ -6,7 +6,8 @@ music is gone. Two things made that worse with the current core:
 
 - It reads the setting "Ignore Existing Files" from ``general`` (since OrpheusDL
   4dbf612, 2026-08-20). The app keeps it under ``advanced``, so the switch did
-  nothing and every existing file was deleted and loaded again.
+  nothing and every existing file was deleted and loaded again. The core also
+  drops the app's key from settings.json at every start (:func:`keep_switch`).
 - On a retry it deletes the file even with the setting on.
 
 The core is not part of this repo, so gui.py calls :func:`install` before every
@@ -24,6 +25,7 @@ Only ``download_track`` is covered. The core's own parallel download
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -54,14 +56,77 @@ def _key(path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def skip_existing(settings) -> bool:
-    """Whether existing files are skipped; yes if no section has the setting."""
+def stored_switch(settings) -> bool | None:
+    """The setting from the "global" part of the settings; None if no section has it."""
     values = [
         section[SETTING]
         for section in ((settings or {}).get("general"), (settings or {}).get("advanced"))
         if isinstance(section, dict) and SETTING in section
     ]
-    return any(map(bool, values)) if values else True
+    return any(map(bool, values)) if values else None
+
+
+def skip_existing(settings) -> bool:
+    """Whether existing files are skipped; yes if no section has the setting."""
+    return stored_switch(settings) is not False
+
+
+def apply_switch(downloader_settings, stored_settings) -> str:
+    """Give the downloader the stored setting instead of a filled-in default.
+
+    Returns a note for the user if it is stored nowhere, else "".
+    """
+    value = stored_switch(stored_settings)
+    for section in ("general", "advanced"):
+        if isinstance(downloader_settings.get(section), dict):
+            downloader_settings[section].pop(SETTING, None)
+    if value is None:
+        return (
+            'The setting "Ignore Existing Files" is missing, so existing files are skipped. '
+            "Save the settings once to choose."
+        )
+    downloader_settings.setdefault("advanced", {})[SETTING] = value
+    return ""
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def keep_switch(orpheus_class) -> None:
+    """Keep the app's setting in settings.json. Safe to call again.
+
+    At every start the core writes the file anew with only the keys it knows.
+    """
+    original = orpheus_class.update_module_storage
+    if getattr(original, "_keeps_switch", False):
+        return
+
+    def update_module_storage(self, *args, **kwargs):
+        path = self.settings_location
+        try:
+            value = stored_switch(_read_json(path).get("global"))
+        except (OSError, ValueError, AttributeError):
+            value = None
+        result = original(self, *args, **kwargs)
+        if value is None:
+            return result
+        try:
+            settings = _read_json(path)
+            advanced = settings["global"].setdefault("advanced", {})
+            if advanced.get(SETTING) is not value:
+                advanced[SETTING] = value
+                new = f"{path}.new"
+                with open(new, "w", encoding="utf-8") as handle:
+                    json.dump(settings, handle, indent=4)
+                os.replace(new, path)
+        except (OSError, ValueError, KeyError, AttributeError) as exc:
+            print(f'[Settings] Could not keep "Ignore Existing Files": {exc}')
+        return result
+
+    update_module_storage._keeps_switch = True
+    orpheus_class.update_module_storage = update_module_storage
 
 
 def missing_hooks(core) -> list[str]:

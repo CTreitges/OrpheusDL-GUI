@@ -96,9 +96,13 @@ def missing_protection() -> list[str]:
 
     try:
         core = importlib.import_module("orpheus.music_downloader")
+        orpheus = importlib.import_module("orpheus.core").Orpheus
     except Exception as exc:
-        return [f"orpheus.music_downloader ({type(exc).__name__}: {exc})"]
-    return [f"orpheus.music_downloader: {name}" for name in missing_hooks(core)]
+        return [f"orpheus ({type(exc).__name__}: {exc})"]
+    missing = [f"orpheus.music_downloader: {name}" for name in missing_hooks(core)]
+    if not hasattr(orpheus, "update_module_storage"):
+        missing.append("orpheus.core: Orpheus.update_module_storage")
+    return missing
 
 
 def main(argv: list[str]) -> int:
