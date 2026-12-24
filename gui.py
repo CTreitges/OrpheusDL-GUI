@@ -10972,18 +10972,31 @@ _last_auto_opened_qobuz_auth_url = None
 # --- Failed Tracks Panel state ---
 _failed_tracks_session = []  # list of (display_name, reason) tuples
 _current_download_track_name = None  # last "=== Downloading track X" seen in log
+_failed_track_waits_for_reason = False  # the last entry comes from a "Track failed" banner without a reason
+_concurrent_failed_names = set()  # names printed in "NN/NN ❌ name: reason" lines, to split them correctly
 
 def _clear_failed_tracks():
     """Clear the failed tracks list and hide the panel. Call at the start of each new download."""
-    global _failed_tracks_session, _current_download_track_name
+    global _failed_tracks_session, _current_download_track_name, _failed_track_waits_for_reason
     _failed_tracks_session = []
     _current_download_track_name = None
+    _failed_track_waits_for_reason = False
+    _concurrent_failed_names.clear()
     _refresh_failed_panel()
 
 def _add_failed_track(name, reason):
     global _failed_tracks_session
     _failed_tracks_session.append((name, reason))
     _refresh_failed_panel()
+
+def _set_reason_of_last_failed_track(name, reason):
+    """Complete the entry of a single track: the core prints "Track failed" first, the reason is known after it."""
+    global _failed_track_waits_for_reason
+    if _failed_track_waits_for_reason and _failed_tracks_session:
+        # A track that fails before its header line was listed under the name of the track before it.
+        _failed_tracks_session[-1] = (name or _failed_tracks_session[-1][0], reason)
+        _refresh_failed_panel()
+    _failed_track_waits_for_reason = False
 
 def _refresh_failed_panel():
     """Update the failed tracks panel widgets to match current _failed_tracks_session."""
@@ -11021,7 +11034,7 @@ def _refresh_failed_panel():
 
 def _detect_failed_track_from_log(raw_line):
     """Parse a log line and update the failed tracks panel if it indicates a failure."""
-    global _current_download_track_name
+    global _current_download_track_name, _failed_track_waits_for_reason
     try:
         # Strip color/platform markers and ANSI escapes
         plain = re.sub(r'\|(?:RED|YELLOW|GRAY|GREEN|WHITE|RESET|PLATFORM_\w+)\|', '', raw_line)
@@ -11044,18 +11057,20 @@ def _detect_failed_track_from_log(raw_line):
         if re.search(r'=== .{0,5} Track failed', plain):
             name = _current_download_track_name or 'Unknown track'
             _add_failed_track(name, '')
+            _failed_track_waits_for_reason = True
             _current_download_track_name = None
             return
 
         # Concurrent failure: "03/10 ❌ Track Name: Error reason (failed)"
         # Also match Windows ASCII "x" from the core concurrent printer.
         m = re.search(
-            r'\d+/\d+\s+(?:❌|x)\s+(.+?)(?::\s+(.+?))?\s*\(failed\)\s*$',
+            r'\d+/\d+\s+(?:❌|x)\s+(.+?)\s*\(failed\)\s*$',
             plain,
             flags=re.IGNORECASE,
         )
         if m:
-            _add_failed_track(m.group(1).strip(), (m.group(2) or '').strip())
+            from hires.failure_reason import split_failed_entry
+            _add_failed_track(*split_failed_entry(m.group(1), _concurrent_failed_names))
     except Exception:
         pass
 
@@ -11124,6 +11139,9 @@ def update_log_area():
         while messages_processed < max_messages_per_update:
             try: 
                 msg = output_queue.get_nowait()
+                if isinstance(msg, tuple):  # hires.failure_reason.TrackFailure, not a log line
+                    _set_reason_of_last_failed_track(*msg)
+                    continue
                 _maybe_auto_open_qobuz_auth_url(msg)
                 if is_searching:
                     # Drain quickly; skip log_textbox parsing/rendering during search.
@@ -12144,6 +12162,7 @@ def patch_download_file_for_cancellation():
                                     error_reason = error_msg.split(":", 1)[1].strip() if ":" in error_msg else error_msg
                                 else:
                                     error_reason = error_msg
+                                _concurrent_failed_names.add(track_name.strip())
                                 self.print(f'{indent_prefix}{completion_counter:0{total_digits}d}/{total_tasks} ❌ {track_name}: {error_reason} |GRAY|(failed)|RESET|', drop_level=1)
                             else:
                                 self.print(f'{indent_prefix}{completion_counter:0{total_digits}d}/{total_tasks} ✓ {track_name}', drop_level=1)
@@ -12252,6 +12271,11 @@ def patch_download_file_for_cancellation():
                                 progress_queue.put((index, track_name, "SKIPPED"))
                             elif result == "RATE_LIMITED":
                                 progress_queue.put((index, track_name, "RATE_LIMITED"))
+                            elif result == failure_reason.UNAVAILABLE_RESULT:
+                                # A failure the core returns as text: without an error it would count as downloaded.
+                                error = failure_reason.failed_track_error()
+                                progress_queue.put((index, track_name, error))
+                                return (index, None, error)
                             elif result is None:
                                 progress_queue.put((index, track_name, failure_reason.failed_track_error()))
                             else:
@@ -12387,7 +12411,15 @@ def patch_download_file_for_cancellation():
                     global _download_cancelled
                     if _download_cancelled:
                         raise DownloadCancelledError("Download cancelled before track download")
-                    return Downloader._original_download_track(self, track_id, **kwargs)
+                    if not kwargs.get('verbose', True):  # the concurrent worker shows the reason itself
+                        return Downloader._original_download_track(self, track_id, **kwargs)
+                    failure_reason.reset()
+                    result = Downloader._original_download_track(self, track_id, **kwargs)
+                    failure = failure_reason.track_failure(result)
+                    if failure is not None:
+                        # Same queue as the log lines, so it arrives after the "Track failed" banner.
+                        output_queue.put(failure)
+                    return result
                 Downloader.download_track = cancellable_download_track
                 print("[Patch] Applied cancellable download_track patch.")
             try:

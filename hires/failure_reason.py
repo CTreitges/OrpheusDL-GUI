@@ -8,28 +8,60 @@ upstream code, so the fix sits here: :func:`install` wraps the core's
 ``_log_track_download_error``. When the core only knows ``Download failed`` and
 the call comes from inside the ``except`` block of ``download_track``, the text
 of that exception becomes the reason. The wrapper remembers the reason per
-thread, so gui.py's concurrent worker can show it in the failed-tracks list
-(:func:`failed_track_error`).
+thread, so gui.py can show it in the failed-tracks list: its concurrent worker
+through :func:`failed_track_error`, a single track through :func:`track_failure`.
 """
 
 from __future__ import annotations
 
 import sys
 import threading
+from typing import NamedTuple
 
 GENERIC_REASON = "Download failed"
+# download_track returns this text, not None, for a track the service does not have.
+UNAVAILABLE_RESULT = "This song is unavailable."
+RATE_LIMITED_RESULT = "RATE_LIMITED"
 
 _state = threading.local()
+
+
+class TrackFailure(NamedTuple):
+    """Name (None if the core did not get that far) and reason of one failed track."""
+
+    name: str | None
+    reason: str
 
 
 def reset() -> None:
     """Forget the reason of the previous track in this thread."""
     _state.reason = None
+    _state.name = None
 
 
 def failed_track_error() -> Exception:
     """Exception for a track whose download_track returned None."""
     return Exception(getattr(_state, "reason", None) or GENERIC_REASON)
+
+
+def track_failure(result) -> TrackFailure | None:
+    """What the failed list needs for the result of download_track, None if it did not fail."""
+    if result == RATE_LIMITED_RESULT:
+        return TrackFailure(None, "Rate limited")
+    if result is None or result == UNAVAILABLE_RESULT:
+        return TrackFailure(getattr(_state, "name", None), str(failed_track_error()))
+    return None
+
+
+def split_failed_entry(entry: str, names) -> tuple[str, str]:
+    """Split "name: reason" of a failed line; ``names`` holds the names that contain ": " themselves."""
+    cut = entry.rfind(": ")
+    while cut > 0:
+        if entry[:cut] in names:
+            return entry[:cut], entry[cut + 2:].strip()
+        cut = entry.rfind(": ", 0, cut)
+    name, _, reason = entry.partition(": ")
+    return name.strip(), reason.strip()
 
 
 def _exception_handled_in_download_track():
@@ -74,6 +106,7 @@ def install(downloader_cls, simplify=None) -> None:
             reason = resolve_reason(reason, simplify)
         except Exception:
             _state.reason = None  # a better reason must never stop the error log
+        _state.name = getattr(kwargs.get("track_info"), "name", None)
         return original(self, reason, *args, **kwargs)
 
     _log_track_download_error._keeps_failure_reason = True
