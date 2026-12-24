@@ -644,7 +644,9 @@ class SpotifyImportController:
         state = secrets.token_urlsafe(16)
         url, verifier = backend.begin_authorization(state=state)
         if on_status:
-            self.dispatch(on_status, "Opening your browser to sign in to Spotify…")
+            note = getattr(backend, "redirect_note", "")
+            opening = "Opening your browser to sign in to Spotify…"
+            self.dispatch(on_status, f"{note} {opening}" if note else opening)
         self._open_url(url)
         code = self._wait_for_code(backend.redirect_uri, state)
         backend.exchange_code(code, verifier)

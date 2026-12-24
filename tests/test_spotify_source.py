@@ -1346,6 +1346,100 @@ def test_callback_server_reports_an_unusable_port():
 # bare timeout. That was the whole of "the Spotify login doesn't work".
 # ---------------------------------------------------------------------------
 
+class TestOnlyThisComputer:
+    """A redirect_uri from the settings must not open the callback port to the network."""
+
+    LOCAL = (
+        "http://127.0.0.1:5555/x",
+        "http://[::1]:5555/x",
+        "http://localhost:5555/x",
+        "http://LOCALHOST:5555/x",
+        "http://127.0.0.1:5555",
+        "http://127.0.0.1/callback?a=b",
+        ss.DEFAULT_REDIRECT_URI,
+    )
+    FOREIGN = (
+        "http://0.0.0.0:5555/x",
+        "http://[::]:5555/x",
+        "http://192.168.1.20:5555/x",
+        "http://example.invalid:5555/x",
+        "http://127.0.0.1@0.0.0.0:5555/x",
+        "http://127.0.0.1.example.invalid:5555/x",
+        "http://127.0.0.1:99999/x",
+        "http://[::1:5555/x",
+        "0.0.0.0:5555/x",
+        "http:///x",
+        "http://127.0.0.1:0/x",
+        "https://127.0.0.1:5555/x",
+        "//127.0.0.1:5555/x",
+        "localhost:5555/x",
+        "http://user@127.0.0.1:5555/x",
+        "http://example.invalid\\@127.0.0.1:5555/x",
+        "http://127.0.0.1:5555/x\ny",
+        "http://127.0.0.1:\u0665\u0665/x",
+        "http://localho\u017ft:5555/x",  # equals "s" when case is ignored
+    )
+
+    @pytest.mark.parametrize("uri", LOCAL)
+    def test_a_local_address_is_used_as_configured(self, uri):
+        backend = ss.WebApiBackend("cid", "secret", redirect_uri=uri)
+        assert backend.redirect_uri == uri
+        assert backend.redirect_note == ""
+
+    @pytest.mark.parametrize("uri", FOREIGN)
+    def test_any_other_address_gives_way_to_the_default_with_a_note(self, uri):
+        backend = ss.WebApiBackend("cid", "secret", redirect_uri=uri)
+        assert backend.redirect_uri == ss.DEFAULT_REDIRECT_URI
+        assert uri in backend.redirect_note
+        assert ss.DEFAULT_REDIRECT_URI in backend.redirect_note
+        # Spotify must be told the same address we listen on.
+        url, _verifier = backend.begin_authorization(state="S")
+        from urllib.parse import parse_qs, urlparse
+        assert parse_qs(urlparse(url).query)["redirect_uri"] == [ss.DEFAULT_REDIRECT_URI]
+
+    @pytest.mark.parametrize("uri", ["", "   ", None])
+    def test_no_address_means_the_default_without_a_note(self, uri):
+        backend = ss.WebApiBackend("cid", "secret", redirect_uri=uri)
+        assert (backend.redirect_uri, backend.redirect_note) == (ss.DEFAULT_REDIRECT_URI, "")
+
+    @staticmethod
+    def _bound(uri):
+        """Address the listener binds to; stops before a socket is opened."""
+        seen = []
+
+        def factory(address, _handler):
+            seen.append(address)
+            raise OSError("stop here")
+
+        with pytest.raises(AuthRequiredError) as excinfo:
+            ss.wait_for_authorization_code(uri, expected_state="S", timeout=1.0, server_factory=factory)
+        return seen, str(excinfo.value)
+
+    @pytest.mark.parametrize("uri", FOREIGN)
+    def test_the_listener_itself_never_opens_another_address(self, uri):
+        seen, message = self._bound(uri)
+        assert seen == []
+        assert uri in message
+
+    def test_the_listener_binds_loopback_numbers_not_names(self):
+        """The hosts file decides what "localhost" is; the number is always this computer."""
+        assert self._bound("http://localhost:5555/x")[0] == [("127.0.0.1", 5555)]
+        assert self._bound("http://127.0.0.1:5555/x")[0] == [("127.0.0.1", 5555)]
+        assert self._bound("http://[::1]:5555/x")[0] == [("::1", 5555)]
+
+    def test_sign_in_works_over_ipv6(self):
+        import socket
+
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.bind(("::1", 0))
+                port = probe.getsockname()[1]
+        except OSError:
+            pytest.skip("no IPv6 loopback here")
+        out = _run_callback(f"http://[::1]:{port}/callback", "S", "code=C&state=S")
+        assert out.get("code") == "C"
+
+
 class TestRedirectUri:
     def test_the_default_matches_what_the_setup_panel_hands_out(self):
         """These two drifting apart is exactly what broke sign-in.
