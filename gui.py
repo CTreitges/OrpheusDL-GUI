@@ -10989,12 +10989,16 @@ def _add_failed_track(name, reason):
     _failed_tracks_session.append((name, reason))
     _refresh_failed_panel()
 
-def _set_reason_of_last_failed_track(name, reason):
-    """Complete the entry of a single track: the core prints "Track failed" first, the reason is known after it."""
-    global _failed_track_waits_for_reason
-    if _failed_track_waits_for_reason and _failed_tracks_session:
-        # A track that fails before its header line was listed under the name of the track before it.
-        _failed_tracks_session[-1] = (name or _failed_tracks_session[-1][0], reason)
+def _note_single_track(event):
+    """A single track started or failed (TrackStart, TrackFailure of hires.failure_reason)."""
+    from hires.failure_reason import TrackStart
+    global _current_download_track_name, _failed_track_waits_for_reason
+    if isinstance(event, TrackStart):
+        # A track may fail before its header line; without this it is listed under the title before it.
+        _current_download_track_name = event.name
+    elif _failed_track_waits_for_reason and _failed_tracks_session:
+        # The core prints "Track failed" first, the reason is known after it.
+        _failed_tracks_session[-1] = (event.name or _failed_tracks_session[-1][0], event.reason)
         _refresh_failed_panel()
     _failed_track_waits_for_reason = False
 
@@ -11139,8 +11143,8 @@ def update_log_area():
         while messages_processed < max_messages_per_update:
             try: 
                 msg = output_queue.get_nowait()
-                if isinstance(msg, tuple):  # hires.failure_reason.TrackFailure, not a log line
-                    _set_reason_of_last_failed_track(*msg)
+                if isinstance(msg, tuple):  # not a log line
+                    _note_single_track(msg)
                     continue
                 _maybe_auto_open_qobuz_auth_url(msg)
                 if is_searching:
@@ -12414,10 +12418,11 @@ def patch_download_file_for_cancellation():
                     if not kwargs.get('verbose', True):  # the concurrent worker shows the reason itself
                         return Downloader._original_download_track(self, track_id, **kwargs)
                     failure_reason.reset()
+                    # Same queue as the log lines, so both arrive in order with the header and "Track failed".
+                    output_queue.put(failure_reason.track_start(track_id))
                     result = Downloader._original_download_track(self, track_id, **kwargs)
                     failure = failure_reason.track_failure(result)
                     if failure is not None:
-                        # Same queue as the log lines, so it arrives after the "Track failed" banner.
                         output_queue.put(failure)
                     return result
                 Downloader.download_track = cancellable_download_track

@@ -22,8 +22,15 @@ GENERIC_REASON = "Download failed"
 # download_track returns this text, not None, for a track the service does not have.
 UNAVAILABLE_RESULT = "This song is unavailable."
 RATE_LIMITED_RESULT = "RATE_LIMITED"
+MAX_LISTED = 200  # characters of a reason in the failed list
 
 _state = threading.local()
+
+
+class TrackStart(NamedTuple):
+    """A single track begins; ``name`` stands for it until the core prints its title."""
+
+    name: str
 
 
 class TrackFailure(NamedTuple):
@@ -44,6 +51,15 @@ def failed_track_error() -> Exception:
     return Exception(getattr(_state, "reason", None) or GENERIC_REASON)
 
 
+def track_start(track_id) -> TrackStart:
+    if isinstance(track_id, dict):
+        track_id = track_id.get("id")
+    text = _one_line(getattr(track_id, "id", track_id) or "")
+    # Some services pass a whole dictionary as text, that is no name for the list.
+    return TrackStart(f"Track {text}" if text and len(text) <= 80 and "{" not in text and "%7B" not in text
+                      else "Unknown track")
+
+
 def track_failure(result) -> TrackFailure | None:
     """What the failed list needs for the result of download_track, None if it did not fail."""
     if result == RATE_LIMITED_RESULT:
@@ -55,6 +71,7 @@ def track_failure(result) -> TrackFailure | None:
 
 def split_failed_entry(entry: str, names) -> tuple[str, str]:
     """Split "name: reason" of a failed line; ``names`` holds the names that contain ": " themselves."""
+    entry += " "  # an exception without a text leaves "name:"
     cut = entry.rfind(": ")
     while cut > 0:
         if entry[:cut] in names:
@@ -89,8 +106,11 @@ def resolve_reason(reason, simplify=None):
             text = simplify(str(exc)) if simplify else str(exc)
             if text and _one_line(text):
                 reason = _one_line(text)
-    # The failed list reads one "NN/NN ❌ name: reason (failed)" line per track.
-    listed = _one_line(reason) if reason else ""
+    # The failed list reads one "NN/NN ❌ name: reason (failed)" line per track. It says what
+    # error.txt says: the raw text of an exception can hold an address with a token.
+    listed = _one_line(simplify(str(reason)) if simplify else reason) if reason else ""
+    if len(listed) > MAX_LISTED:
+        listed = listed[:MAX_LISTED - 3] + "..."
     _state.reason = None if not listed or listed == GENERIC_REASON else listed
     return reason
 
@@ -106,7 +126,8 @@ def install(downloader_cls, simplify=None) -> None:
             reason = resolve_reason(reason, simplify)
         except Exception:
             _state.reason = None  # a better reason must never stop the error log
-        _state.name = getattr(kwargs.get("track_info"), "name", None)
+        name = getattr(kwargs.get("track_info"), "name", None)
+        _state.name = _one_line(name) if name else None
         return original(self, reason, *args, **kwargs)
 
     _log_track_download_error._keeps_failure_reason = True
