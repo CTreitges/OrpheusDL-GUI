@@ -549,7 +549,8 @@ def spotify_redirect_uri(gui: Any) -> str:
     registering, so anyone who followed that panel can sign in without
     configuring anything else. Overridable for people whose Spotify app is
     registered against a different one -- Spotify only redirects to URIs the
-    app actually lists, so this has to be able to follow.
+    app actually lists, so this has to be able to follow. As configured:
+    the backend replaces an address that is not on this computer.
     """
     from .spotify_source import DEFAULT_REDIRECT_URI
 
@@ -701,13 +702,13 @@ def make_spotify_status_provider(gui: Any) -> Callable[[], Any]:
             # Naming the redirect URI here is the difference between a sign-in
             # that hangs for five minutes and one the user can fix: Spotify
             # only redirects back to URIs their app actually lists.
+            from .spotify_source import checked_redirect_uri
+
+            redirect_uri, note = checked_redirect_uri(spotify_redirect_uri(gui))
             return status(
                 AccountState.SIGNED_OUT,
                 "Sign in to reach your own playlists and Liked Songs.",
-                hint=(
-                    "Your Spotify app must list this redirect URI: "
-                    f"{spotify_redirect_uri(gui)}"
-                ),
+                hint=note or f"Your Spotify app must list this redirect URI: {redirect_uri}",
             )
 
         account = ""

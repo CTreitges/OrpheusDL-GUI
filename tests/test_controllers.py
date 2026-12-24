@@ -658,6 +658,14 @@ class TestSpotifySignIn:
             ),
         )
 
+    def test_sign_in_says_when_the_configured_address_is_not_used(self, queue):
+        source = AuthAwareSource(authorized=False)
+        source.web.redirect_note = "Address not used."
+        done, errors, status = [], [], []
+        wait(self._ctrl(queue, source).sign_in(lambda: done.append(True), errors.append, on_status=status.append))
+        assert (done, errors) == ([True], [])
+        assert status[0].startswith("Address not used. Opening your browser")
+
     def test_load_playlists_signs_in_first_when_unauthorized(self, queue):
         """The regression: this path previously could not work at all."""
         source = AuthAwareSource(
