@@ -702,6 +702,9 @@ class TestSpotifyRedirectHint:
     def test_names_the_configured_local_address(self, tmp_path):
         assert self._hint(tmp_path, "http://127.0.0.1:5555/x").endswith("redirect URI: http://127.0.0.1:5555/x")
 
+    def test_a_number_in_the_settings_gets_the_note_too(self, tmp_path):
+        assert "is not used: 5555." in self._hint(tmp_path, 5555)
+
     def test_says_that_a_network_address_is_not_used(self, tmp_path):
         hint = self._hint(tmp_path, "http://0.0.0.0:5555/x")
         assert "is not used: http://0.0.0.0:5555/x" in hint

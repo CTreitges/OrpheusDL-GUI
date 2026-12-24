@@ -332,21 +332,19 @@ _CALLBACK_PAGE = (
 )
 
 
-#: The only hosts the sign-in may listen on. Anything else (0.0.0.0, a LAN
-#: address) would open the callback port to the network.
-LOCAL_REDIRECT_HOSTS = ("127.0.0.1", "::1", "localhost")
+#: The only addresses the sign-in may listen on. Any other host (0.0.0.0, a LAN
+#: address) would open the callback port to the network; the listener speaks
+#: plain HTTP, so https could never be answered.
+_LOCAL_REDIRECT = re.compile(
+    r"http://(?:127\.0\.0\.1|\[::1\]|localhost)(?::(?P<port>[0-9]{1,5}))?(?:[/?#][!-\[\]-~]*)?",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def is_local_redirect_uri(redirect_uri: str) -> bool:
-    """True if ``redirect_uri`` is readable and points to this computer."""
-    from urllib.parse import urlparse
-
-    try:
-        parsed = urlparse(redirect_uri)
-        parsed.port  # raises ValueError for a port that is none
-    except ValueError:
-        return False
-    return parsed.hostname in LOCAL_REDIRECT_HOSTS
+    """True if ``redirect_uri`` is a plain http address on this computer."""
+    match = _LOCAL_REDIRECT.fullmatch(redirect_uri)
+    return bool(match) and 1 <= int(match["port"] or 80) <= 65535
 
 
 def checked_redirect_uri(redirect_uri: str) -> Tuple[str, str]:
@@ -356,7 +354,7 @@ def checked_redirect_uri(redirect_uri: str) -> Tuple[str, str]:
         return configured or DEFAULT_REDIRECT_URI, ""
     return DEFAULT_REDIRECT_URI, (
         f"The Spotify redirect address in your settings is not used: {configured}. "
-        "It must be on this computer (127.0.0.1, ::1 or localhost). "
+        "It must be on this computer, like http://127.0.0.1:5555/callback. "
         f"Using {DEFAULT_REDIRECT_URI} instead; your Spotify app must list it."
     )
 

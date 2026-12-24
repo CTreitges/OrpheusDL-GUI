@@ -1349,7 +1349,15 @@ def test_callback_server_reports_an_unusable_port():
 class TestOnlyThisComputer:
     """A redirect_uri from the settings must not open the callback port to the network."""
 
-    LOCAL = ("http://127.0.0.1:5555/x", "http://[::1]:5555/x", "http://localhost:5555/x", "http://LOCALHOST:5555/x")
+    LOCAL = (
+        "http://127.0.0.1:5555/x",
+        "http://[::1]:5555/x",
+        "http://localhost:5555/x",
+        "http://LOCALHOST:5555/x",
+        "http://127.0.0.1:5555",
+        "http://127.0.0.1/callback?a=b",
+        ss.DEFAULT_REDIRECT_URI,
+    )
     FOREIGN = (
         "http://0.0.0.0:5555/x",
         "http://[::]:5555/x",
@@ -1361,6 +1369,15 @@ class TestOnlyThisComputer:
         "http://[::1:5555/x",
         "0.0.0.0:5555/x",
         "http:///x",
+        "http://127.0.0.1:0/x",
+        "https://127.0.0.1:5555/x",
+        "//127.0.0.1:5555/x",
+        "localhost:5555/x",
+        "http://user@127.0.0.1:5555/x",
+        "http://example.invalid\\@127.0.0.1:5555/x",
+        "http://127.0.0.1:5555/x\ny",
+        "http://127.0.0.1:\u0665\u0665/x",
+        "http://localho\u017ft:5555/x",  # equals "s" when case is ignored
     )
 
     @pytest.mark.parametrize("uri", LOCAL)

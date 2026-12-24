@@ -557,7 +557,7 @@ def spotify_redirect_uri(gui: Any) -> str:
     settings = getattr(gui, "current_settings", None)
     if isinstance(settings, dict):
         creds = (settings.get("credentials") or {}).get("Spotify") or {}
-        configured = (creds.get("redirect_uri") or "").strip()
+        configured = str(creds.get("redirect_uri") or "").strip()
         if configured:
             return configured
     return DEFAULT_REDIRECT_URI
