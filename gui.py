@@ -8019,6 +8019,8 @@ def _import_orpheus_modules():
         from orpheus.music_downloader import beauty_format_seconds as _beauty_format_seconds, Downloader as _Downloader
         from utils.models import (ImageFileTypeEnum as _ImageFileTypeEnum, CoverCompressionEnum as _CoverCompressionEnum, Oprinter as _Oprinter, DownloadTypeEnum as _DownloadTypeEnum)
         
+        from hires import existing_files
+        existing_files.keep_switch(_Orpheus)
         Orpheus = _Orpheus
         MediaIdentification = _MediaIdentification
         ManualEnum = _ManualEnum
@@ -12000,6 +12002,8 @@ def patch_download_file_for_cancellation():
             # The certificate check stays on (requests' default): with verify=False anyone on the
             # network path could pose as the download server and read the headers (security audit O-1).
             r = utils_module.r_session.get(url, stream=True, headers=headers)
+            from hires.existing_files import check_response
+            check_response(r)
 
             total = None
             if 'content-length' in r.headers:
@@ -12729,6 +12733,10 @@ def run_download_in_thread(orpheus, url, output_path, gui_settings, search_resul
             else:
                 # Non-dict section, use fresh value or default
                 downloader_settings[section_key] = fresh_section if fresh_section else default_section
+        from hires import existing_files
+        _switch_note = existing_files.apply_switch(downloader_settings, fresh_global_settings)
+        if _switch_note:
+            print(f"|GRAY|{_switch_note}|RESET|")
         if "advanced" in downloader_settings and \
            "conversion_flags" in downloader_settings["advanced"] and \
            "mp3" in downloader_settings["advanced"]["conversion_flags"]:
@@ -12810,6 +12818,9 @@ def run_download_in_thread(orpheus, url, output_path, gui_settings, search_resul
 
         module_controls_dict = orpheus.module_controls
         oprinter = Oprinter()
+        # An existing track is replaced only by a complete new file. Raises if the core
+        # cannot be wrapped; then nothing is downloaded.
+        existing_files.install(sys.modules[Downloader.__module__])
         downloader = Downloader(settings=downloader_settings, module_controls=module_controls_dict, oprinter=oprinter, path=output_path, use_ansi_colors=False)
         downloader.full_settings = {
             'global': downloader_settings,
@@ -20014,6 +20025,8 @@ def run_download_in_subprocess(url, output_path, gui_settings, search_result_dat
         from orpheus.core import Orpheus
         from orpheus.music_downloader import Downloader
         from utils.models import Oprinter
+        from hires import existing_files
+        existing_files.keep_switch(Orpheus)
         orpheus_subprocess = Orpheus()
         class SubprocessQueueWriter:
             def __init__(self, queue_ref):
