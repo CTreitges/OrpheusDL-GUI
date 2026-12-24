@@ -686,3 +686,26 @@ class TestFourServiceCards:
     def test_soundcloud_and_youtube_each_have_an_explanation(self):
         assert "Go+" in SERVICE_INFO["SoundCloud"] and "token" in SERVICE_INFO["SoundCloud"]
         assert "cookies.txt" in SERVICE_INFO["YouTube"]
+
+
+class TestSpotifyRedirectHint:
+    @staticmethod
+    def _hint(tmp_path, redirect_uri):
+        from types import SimpleNamespace
+
+        from hires.integration import make_spotify_status_provider
+
+        creds = {"client_id": "cid", "client_secret": "secret", "redirect_uri": redirect_uri}
+        gui = SimpleNamespace(current_settings={"credentials": {"Spotify": creds}}, application_path=str(tmp_path))
+        return make_spotify_status_provider(gui)().hint
+
+    def test_names_the_configured_local_address(self, tmp_path):
+        assert self._hint(tmp_path, "http://127.0.0.1:5555/x").endswith("redirect URI: http://127.0.0.1:5555/x")
+
+    def test_a_number_in_the_settings_gets_the_note_too(self, tmp_path):
+        assert "is not used: 5555." in self._hint(tmp_path, 5555)
+
+    def test_says_that_a_network_address_is_not_used(self, tmp_path):
+        hint = self._hint(tmp_path, "http://0.0.0.0:5555/x")
+        assert "is not used: http://0.0.0.0:5555/x" in hint
+        assert "http://127.0.0.1:4381/login" in hint

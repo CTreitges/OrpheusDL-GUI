@@ -41,7 +41,7 @@ env:
   # "audible": gui.py puts modules/ first on sys.path, which would hide the
   # audible package the module imports.
   AUDIBLE_REPO: https://github.com/CTreitges/orpheusdl-audible
-  AUDIBLE_REF: 6ee768015c55f4581477cc2eea323745ef9a3471
+  AUDIBLE_REF: e9fc52bd344303b75322ff056b559ab1c2a8c0a7
   # Every other module at a fixed commit too (security audit O-4): a clone of
   # the default branch would ship whatever is there on the day of the build.
   # These are the commits release v2.0.3-hires.17 was built from. Moving one
@@ -69,7 +69,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - run: pip install pytest==9.2.0 requests==2.34.2 mutagen==1.48.1
+      - run: pip install pytest==9.2.0 requests==2.34.2 mutagen==1.48.1 tqdm==4.70.2
       - run: python -m pytest tests/ -v
 
   build:
@@ -183,9 +183,13 @@ jobs:
           printf 'VERSION = "%s"\n' "$version" > app/hires/_build_version.py
           echo "Baked version $version"
 
+      # bash on every system: PowerShell (the Windows default) goes on after a
+      # failed command in the middle of the block.
       - name: Install Python dependencies
         working-directory: app
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip==26.3.1 setuptools==84.2.1 wheel==0.48.0
           # requirements.txt belongs to the core and moves with it (#14): its
           # packages, and what they pull in, stay unpinned by that decision.

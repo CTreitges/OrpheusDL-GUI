@@ -227,3 +227,49 @@ def test_release_build_checks_the_built_app_refuses_untrusted_certificates():
     assert "if: matrix.label != 'windows'" in step, "must run on macOS"
     assert 'ORPHEUS_TLS_SELFTEST="https://127.0.0.1:8443/ https://' in step
     assert "OrpheusDL GUI.app/Contents/MacOS/OrpheusDL_GUI" in step
+
+
+# -- A failed command must stop its step on every system --
+
+
+def _steps_that_ignore_failures(text):
+    """Multi-line steps that run on Windows in PowerShell, which goes on after a failed command."""
+    loose = []
+    build = text[text.index("\n  build:\n"):text.index("\n  release:\n")]
+    for step in re.split(r"\n      - ", build)[1:]:
+        script = re.search(r"\n        run: \|\n((?:          .*\n|\s*\n)*)", step + "\n")
+        if not script:
+            continue
+        commands = [line for line in script.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
+        never_on_windows = re.search(r"\n        if: matrix\.label (?:== '(?:linux|macos)'|!= 'windows')\n", step)
+        if len(commands) > 1 and not never_on_windows and "\n        shell: bash\n" not in step:
+            loose.append(step.splitlines()[0])
+    return loose
+
+
+def test_release_build_stops_at_the_first_failed_command_on_windows():
+    """A failed pip install in the middle of a PowerShell block does not end the step."""
+    assert _steps_that_ignore_failures(_workflow()) == []
+
+
+def test_the_failure_guard_sees_a_powershell_block():
+    text = (
+        "\n  build:\n    steps:\n"
+        "      - name: Loose\n        run: |\n          # note\n          pip install a\n          pip install b\n\n"
+        "      - name: Bash\n        shell: bash\n        run: |\n          pip install a\n          pip install b\n\n"
+        "      - name: Linux only\n        if: matrix.label == 'linux'\n        run: |\n          a\n          b\n\n"
+        "      - name: One command\n        run: |\n          a\n"
+        "\n  release:\n"
+    )
+    assert _steps_that_ignore_failures(text) == ["name: Loose"]
+
+
+def test_release_test_job_installs_what_the_tests_would_skip_without():
+    """Without tqdm the job skips the checks of the certificate handling in test_download_tls.py."""
+    text = _workflow()
+    job = text[text.index("\n  test:\n"):text.index("\n  build:\n")]
+    with open(os.path.join(REPO, "tests", "test_download_tls.py"), encoding="utf-8") as handle:
+        needed = set(re.findall(r'importorskip\("(\w+)"\)', handle.read()))
+    needed -= {"certifi"}  # comes with requests
+    assert "tqdm" in needed
+    assert [name for name in sorted(needed) if not re.search(rf" {name}==[0-9]", job)] == []
