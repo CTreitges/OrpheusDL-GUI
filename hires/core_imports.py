@@ -12,6 +12,9 @@ imports and a handler catches the import error (or Exception), as gui.py does
 for insert_gamdl_sys_path and utils.sleep. A ``try`` that also does work, like
 the block that loads the core (it switches downloads off on ImportError), is
 checked. ``import utils.x`` checks that the module exists.
+
+It also checks the names hires/existing_files.py wraps: without them the app
+would delete tracks before it has the new file.
 """
 
 from __future__ import annotations
@@ -87,12 +90,23 @@ def missing_core_imports(app_dir: str | Path, packages=CORE_PACKAGES) -> list[st
     return missing
 
 
+def missing_protection() -> list[str]:
+    """Names hires/existing_files.py needs that the core does not have."""
+    from hires.existing_files import missing_hooks
+
+    try:
+        core = importlib.import_module("orpheus.music_downloader")
+    except Exception as exc:
+        return [f"orpheus.music_downloader ({type(exc).__name__}: {exc})"]
+    return [f"orpheus.music_downloader: {name}" for name in missing_hooks(core)]
+
+
 def main(argv: list[str]) -> int:
     app_dir = argv[1] if len(argv) > 1 else "."
-    missing = missing_core_imports(app_dir)
+    missing = missing_core_imports(app_dir) + missing_protection()
     count = len(required_core_imports((Path(app_dir) / "gui.py").read_text(encoding="utf-8")))
     if missing:
-        print("gui.py needs names the OrpheusDL core no longer provides:")
+        print("The app needs names the OrpheusDL core no longer provides:")
         for entry in missing:
             print(f"  - {entry}")
         return 1

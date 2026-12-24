@@ -12117,6 +12117,12 @@ def patch_download_file_for_cancellation():
                 )
             except Exception as e:
                 print(f"[Patch Warning] Could not keep download failure reasons: {e}")
+            # An existing track is replaced only by a complete new file
+            try:
+                from hires import existing_files
+                existing_files.install(_core_downloader)
+            except Exception as e:
+                print(f"[Patch Warning] Existing files are not protected: {e}")
             if not hasattr(Downloader, '_original_concurrent_download_tracks'):
                 Downloader._original_concurrent_download_tracks = Downloader._concurrent_download_tracks
 
