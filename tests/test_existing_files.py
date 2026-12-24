@@ -130,8 +130,9 @@ def test_the_switch_survives_restarts(starts, name, on):
     assert starts[name] == [{"shown": on, "skip": on, "note": False}] * len(starts[name])
 
 
-def test_a_switch_that_is_gone_means_skip_and_says_so(starts):
-    assert starts["gone"] == [{"shown": False, "skip": True, "note": True}]
+def test_a_switch_that_is_gone_means_skip_from_then_on(starts):
+    """The log says so once; from the next start on the app shows it as switched on."""
+    assert starts["gone"] == [{"shown": False, "skip": True, "note": True}, {"shown": True, "skip": True, "note": False}]
 
 
 def test_without_the_protection_the_switch_is_lost_at_the_second_start(core_folder, tmp_path):
@@ -263,6 +264,21 @@ def test_parts_of_a_closed_app_are_removed_later(track):
         {"Song.flac", ".~4567abcd.part", "Song.part", ".~0123abcd.part.flac"})
 
 
+def test_a_running_part_is_kept_whatever_its_date(track):
+    """A module can deliver a file with an old date; another thread must not clean it up."""
+    def fetch(url, file_location, **kwargs):
+        Path(file_location).write_bytes(NEW)
+        os.utime(file_location, (time.time() - 90000,) * 2)
+        existing_files._remove_old_parts(str(track.parent))
+        return file_location
+
+    core = FakeCore(fetch)
+    core.Downloader()._prepare_track_download_path(str(track))
+    core.download_file("u", str(track))
+    assert track.read_bytes() == NEW
+    assert not existing_files._running_parts
+
+
 def test_covers_and_other_files_are_loaded_as_before(track):
     """Only the track the core has just prepared, and only once."""
     calls = []
@@ -315,14 +331,17 @@ def test_a_retry_wish_ends_with_its_download(track):
 
 @pytest.mark.parametrize("settings, skip", [
     ({"advanced": {"ignore_existing_files": True}, "general": {}}, True),
-    ({"general": {"ignore_existing_files": True}, "advanced": {"ignore_existing_files": False}}, True),
+    ({"general": {"ignore_existing_files": True}, "advanced": {"ignore_existing_files": False}}, False),
+    ({"general": {"ignore_existing_files": True}, "advanced": {}}, True),
+    ({"general": {"ignore_existing_files": False}, "advanced": {}}, True),
+    ({"general": {"ignore_existing_files": False}, "advanced": {"ignore_existing_files": True}}, True),
     ({"advanced": {"ignore_existing_files": False}, "general": {}}, False),
     ({"advanced": {}, "general": {}}, True),
     ({"elsewhere": {"ignore_existing_files": False}}, True),
     ({}, True),
     (None, True),
 ])
-def test_the_switch_counts_wherever_it_is_and_its_absence_means_skip(settings, skip):
+def test_the_choice_in_the_app_counts_and_its_absence_means_skip(settings, skip):
     assert existing_files.skip_existing(settings) is skip
 
 
@@ -330,38 +349,47 @@ def test_a_filled_in_default_does_not_count_as_the_users_choice():
     downloader = {"general": {}, "advanced": {"ignore_existing_files": False}}
     assert existing_files.apply_switch(downloader, {"advanced": {}})
     assert existing_files.skip_existing(downloader)
-    assert existing_files.apply_switch(downloader, {"general": {"ignore_existing_files": False}}) == ""
+    assert existing_files.apply_switch(downloader, {"general": {"ignore_existing_files": False}}), "only the core's default"
+    assert existing_files.skip_existing(downloader)
+    assert existing_files.apply_switch(downloader, {"advanced": {"ignore_existing_files": False}}) == ""
     assert not existing_files.skip_existing(downloader)
 
 
-def _fake_orpheus(path, writes):
+def _fake_orpheus(settings, defaults):
     class Orpheus:
-        settings_location = str(path)
+        def __init__(self):
+            self.settings, self.default_global_settings, self.calls = settings, defaults, 0
 
         def update_module_storage(self):
-            path.write_text(writes, encoding="utf-8")
+            self.calls += 1
 
     existing_files.keep_switch(Orpheus)
-    return Orpheus()
+    existing_files.keep_switch(Orpheus)
+    orpheus = Orpheus()
+    orpheus.update_module_storage()
+    assert orpheus.calls == 1
+    return orpheus.default_global_settings
 
 
-def test_keeping_the_switch_changes_nothing_else(tmp_path):
-    path = tmp_path / "settings.json"
-    path.write_text('{"global": {"advanced": {"ignore_existing_files": true}}}', encoding="utf-8")
-    new = {"global": {"general": {"a": 1, "ignore_existing_files": False}, "advanced": {"debug_mode": False}}, "modules": {"x": {"k": "ä"}}}
-    _fake_orpheus(path, json.dumps(new)).update_module_storage()
-    new["global"]["advanced"]["ignore_existing_files"] = True
-    assert json.loads(path.read_text(encoding="utf-8")) == new
-    assert [p.name for p in tmp_path.iterdir()] == ["settings.json"]
+@pytest.mark.parametrize("stored, value", [
+    ({"advanced": {"ignore_existing_files": True}}, True),
+    ({"advanced": {"ignore_existing_files": False}}, False),
+    ({"advanced": {}, "general": {"ignore_existing_files": False}}, True),
+    ({}, True),
+])
+def test_the_core_learns_the_setting_before_it_writes(stored, value):
+    defaults = {"general": {"ignore_existing_files": False, "other": 1}, "advanced": {"debug_mode": False}}
+    assert _fake_orpheus({"global": stored}, defaults) == {
+        "general": {"ignore_existing_files": False, "other": 1},
+        "advanced": {"debug_mode": False, "ignore_existing_files": value},
+    }
 
 
-@pytest.mark.parametrize("before, after", [("not json", "{}"), ("{}", "{}"), (None, "{}"), ('{"global": {"advanced": {"ignore_existing_files": true}}}', "broken")])
-def test_an_unreadable_settings_file_does_not_stop_the_start(tmp_path, before, after):
-    path = tmp_path / "settings.json"
-    if before is not None:
-        path.write_text(before, encoding="utf-8")
-    _fake_orpheus(path, after).update_module_storage()
-    assert path.read_text(encoding="utf-8") == after
+@pytest.mark.parametrize("settings", [{}, None])
+def test_a_start_without_settings_works(settings):
+    """The older core knows the key under advanced only; it gets no second one."""
+    assert _fake_orpheus(settings, {"general": {}, "advanced": {"ignore_existing_files": False}}) == {
+        "general": {}, "advanced": {"ignore_existing_files": True}}
 
 
 # -- Wiring ------------------------------------------------------------------

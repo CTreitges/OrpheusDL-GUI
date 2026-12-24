@@ -98,7 +98,6 @@ with contextlib.redirect_stdout(io.StringIO()):
         write_switch(value)
         results[name] = [start(), start(), start()]
     write_switch(None)
-    app["current_settings"] = {}
-    results["gone"] = [start()]
+    results["gone"] = [start(), start()]
     results["other settings"] = json.loads(SETTINGS.read_text(encoding="utf-8"))["global"]["general"]["search_limit"]
 print(json.dumps(results))

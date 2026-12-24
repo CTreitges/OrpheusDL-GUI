@@ -16,8 +16,8 @@ download. It wraps the core, or raises, and then nothing is downloaded:
 - A track is loaded into a ``.part`` file next to its target. Only the complete
   file replaces the old one; if anything fails, the old one stays untouched.
 - An error page is no track, however large it is (:func:`check_response`).
-- The setting counts wherever it is stored. If it is nowhere, files are skipped:
-  a setting that moves again must not cost music.
+- The app's setting counts, wherever the core looks for its own. If it is
+  missing, files are skipped: a setting that gets lost must not cost music.
 
 Only ``download_track`` is covered. The core's own parallel download
 (``_download_track_async``) is not used here, gui.py replaces it.
@@ -25,7 +25,6 @@ Only ``download_track`` is covered. The core's own parallel download
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -50,6 +49,7 @@ _PAGE_STARTS = (b"<!doctype", b"<html", b"<?xml", b"{")
 
 # One track is handled by one thread from start to end.
 _state = threading.local()
+_running_parts: set[str] = set()
 
 
 def _key(path) -> str:
@@ -57,17 +57,22 @@ def _key(path) -> str:
 
 
 def stored_switch(settings) -> bool | None:
-    """The setting from the "global" part of the settings; None if no section has it."""
-    values = [
-        section[SETTING]
+    """The user's choice from the "global" part of the settings; None if there is none.
+
+    "advanced" is the app's own place. "general" is the core's: "off" there is
+    only its default, "on" somebody has set.
+    """
+    general, advanced = (
+        section if isinstance(section, dict) else {}
         for section in ((settings or {}).get("general"), (settings or {}).get("advanced"))
-        if isinstance(section, dict) and SETTING in section
-    ]
-    return any(map(bool, values)) if values else None
+    )
+    if SETTING in advanced:
+        return bool(advanced[SETTING])
+    return True if general.get(SETTING) else None
 
 
 def skip_existing(settings) -> bool:
-    """Whether existing files are skipped; yes if no section has the setting."""
+    """Whether existing files are skipped; yes if nobody has chosen."""
     return stored_switch(settings) is not False
 
 
@@ -82,48 +87,27 @@ def apply_switch(downloader_settings, stored_settings) -> str:
             downloader_settings[section].pop(SETTING, None)
     if value is None:
         return (
-            'The setting "Ignore Existing Files" is missing, so existing files are skipped. '
-            "Save the settings once to choose."
+            'The setting "Ignore Existing Files" was missing. It is on now, so existing files are skipped; '
+            "change it in the settings."
         )
     downloader_settings.setdefault("advanced", {})[SETTING] = value
     return ""
 
 
-def _read_json(path):
-    with open(path, encoding="utf-8") as handle:
-        return json.load(handle)
-
-
 def keep_switch(orpheus_class) -> None:
     """Keep the app's setting in settings.json. Safe to call again.
 
-    At every start the core writes the file anew with only the keys it knows.
+    At every start the core writes the file anew with only the keys it knows. So
+    it gets to know this one, with the stored value; without one it is switched on.
     """
     original = orpheus_class.update_module_storage
     if getattr(original, "_keeps_switch", False):
         return
 
     def update_module_storage(self, *args, **kwargs):
-        path = self.settings_location
-        try:
-            value = stored_switch(_read_json(path).get("global"))
-        except (OSError, ValueError, AttributeError):
-            value = None
-        result = original(self, *args, **kwargs)
-        if value is None:
-            return result
-        try:
-            settings = _read_json(path)
-            advanced = settings["global"].setdefault("advanced", {})
-            if advanced.get(SETTING) is not value:
-                advanced[SETTING] = value
-                new = f"{path}.new"
-                with open(new, "w", encoding="utf-8") as handle:
-                    json.dump(settings, handle, indent=4)
-                os.replace(new, path)
-        except (OSError, ValueError, KeyError, AttributeError) as exc:
-            print(f'[Settings] Could not keep "Ignore Existing Files": {exc}')
-        return result
+        value = skip_existing((self.settings or {}).get("global"))
+        self.default_global_settings.setdefault("advanced", {})[SETTING] = value
+        return original(self, *args, **kwargs)
 
     update_module_storage._keeps_switch = True
     orpheus_class.update_module_storage = update_module_storage
@@ -156,7 +140,8 @@ def _remove_old_parts(folder) -> None:
     """Parts that stayed when the app was closed during a download."""
     try:
         with os.scandir(folder) as entries:
-            old = [e.path for e in entries if _PART_NAME.fullmatch(e.name) and e.is_file(follow_symlinks=False)
+            old = [e.path for e in entries if _PART_NAME.fullmatch(e.name) and e.path not in _running_parts
+                   and e.is_file(follow_symlinks=False)
                    and time.time() - e.stat(follow_symlinks=False).st_mtime > _PART_LEFT_AFTER]
         for path in old:
             os.remove(path)
@@ -170,6 +155,7 @@ def _load_and_replace(target, load):
     _remove_old_parts(folder)
     part = os.path.join(folder, f".~{uuid.uuid4().hex[:8]}.part")
     _state.loading = True
+    _running_parts.add(part)
     try:
         if not load(part):
             return None
@@ -187,6 +173,7 @@ def _load_and_replace(target, load):
                 os.remove(part)
             except OSError:
                 pass
+        _running_parts.discard(part)
 
 
 class _Shutil:

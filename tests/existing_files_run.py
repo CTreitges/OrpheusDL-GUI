@@ -14,6 +14,7 @@ import http.server
 import io
 import json
 import os
+import queue
 import sys
 import threading
 import types
@@ -118,7 +119,10 @@ def apply_patches_of_the_app():
     path = Path(__file__).resolve().parents[1] / "gui.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     patch = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "patch_download_file_for_cancellation")
-    namespace = {"_download_cancelled": False, "DownloadCancelledError": type("DownloadCancelledError", (Exception,), {})}
+    namespace = {
+        "_download_cancelled": False, "DownloadCancelledError": type("DownloadCancelledError", (Exception,), {}),
+        "output_queue": queue.Queue(),
+    }
     exec(compile(ast.Module(body=[patch], type_ignores=[]), str(path), "exec"), namespace)
     with contextlib.redirect_stdout(io.StringIO()):
         namespace["patch_download_file_for_cancellation"]()
