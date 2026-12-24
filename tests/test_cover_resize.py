@@ -33,6 +33,8 @@ class DownloadCancelledError(Exception):
 
 
 class _LocalResponse:
+    status_code = 200
+
     def __init__(self, path):
         self.headers = {}
         self._path = path
@@ -42,11 +44,14 @@ class _LocalResponse:
             while chunk := handle.read(chunk_size):
                 yield chunk
 
+    def close(self):
+        pass
+
 
 class _LocalSession:
     """Stands in for utils.r_session: the "url" is a local file path."""
 
-    def get(self, url, stream=True, headers=None, verify=True):
+    def get(self, url, stream=True, headers=None, verify=True, timeout=None):
         return _LocalResponse(url)
 
 

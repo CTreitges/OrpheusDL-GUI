@@ -11983,6 +11983,7 @@ def patch_download_file_for_cancellation():
         # In a try of its own: if this fails, the checked download below must still replace the core's.
         try:
             import ssl
+            from hires.file_download import is_cancelled, limit_pause, stop_retrying
             from urllib3.exceptions import MaxRetryError, SSLError as Urllib3SSLError
             from urllib3.util.retry import Retry
             rejected_certificate = (ssl.SSLCertVerificationError,)
@@ -11995,9 +11996,19 @@ def patch_download_file_for_cancellation():
 
             class NoRetryOnRejectedCertificate(Retry):
                 def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+                    if stop_retrying(error, self.history):
+                        raise MaxRetryError(_pool, url, error) from error
                     if isinstance(error, Urllib3SSLError) and error.args and isinstance(error.args[0], rejected_certificate):
                         raise MaxRetryError(_pool, url, error) from error
                     return super().increment(method, url, response, error, _pool, _stacktrace)
+
+                def get_retry_after(self, response):
+                    return limit_pause(super().get_retry_after(response))
+
+                def sleep(self, response=None):
+                    super().sleep(response)
+                    if is_cancelled():
+                        raise MaxRetryError(None, None, None)
 
             for adapter in getattr(utils_module.r_session, 'adapters', {}).values():
                 policy = getattr(adapter, 'max_retries', None)
@@ -12021,18 +12032,22 @@ def patch_download_file_for_cancellation():
             if directory and not os.path.exists(directory):
                 os.makedirs(directory, exist_ok=True)
 
+            from hires.file_download import fetch, part_path, put_in_place
+
+            def check_cancelled():
+                if _download_cancelled:
+                    raise DownloadCancelledError("Download cancelled during file transfer")
+
             # The certificate check stays on (requests' default): with verify=False anyone on the
             # network path could pose as the download server and read the headers (security audit O-1).
-            r = utils_module.r_session.get(url, stream=True, headers=headers)
-            from hires.existing_files import check_response
-            check_response(r)
+            data = fetch(utils_module.r_session, url, headers, check_cancelled)
+            # Raises for an error answer, before any file is opened.
+            total = next(data)
 
-            total = None
-            if 'content-length' in r.headers:
-                total = int(r.headers['content-length'])
-
+            # Only the complete file gets the real name; one that is already there stays until then.
+            part = part_path(file_location)
             try:
-                with open(file_location, 'wb') as f:
+                with open(part, 'wb') as f:
                     if enable_progress_bar and total:
                         import sys
                         from io import StringIO
@@ -12064,31 +12079,17 @@ def patch_download_file_for_cancellation():
                             leave=False,
                             file=IndentedOutput(indent_level)
                         )
-                        for chunk in r.iter_content(chunk_size=1024):
-                            if _download_cancelled:
-                                bar.close()
-                                if os.path.isfile(file_location):
-                                    os.remove(file_location)
-                                raise DownloadCancelledError("Download cancelled during file transfer")
-
-                            if chunk:
+                        try:
+                            for chunk in data:
                                 f.write(chunk)
                                 bar.update(len(chunk))
-                        bar.close()
+                        finally:
+                            bar.close()
                     else:
-                        for chunk in r.iter_content(chunk_size=1024):
-                            if _download_cancelled:
-                                if os.path.isfile(file_location):
-                                    os.remove(file_location)
-                                raise DownloadCancelledError("Download cancelled during file transfer")
-
-                            if chunk:
-                                f.write(chunk)
+                        for chunk in data:
+                            f.write(chunk)
                 if artwork_settings and artwork_settings.get('should_resize', False):
-                    if _download_cancelled:
-                        if os.path.isfile(file_location):
-                            os.remove(file_location)
-                        raise DownloadCancelledError("Download cancelled during artwork processing")
+                    check_cancelled()
                     new_resolution = artwork_settings.get('resolution', 1400)
                     new_format = artwork_settings.get('format', 'jpeg')
                     if new_format == 'jpg': new_format = 'jpeg'
@@ -12100,7 +12101,7 @@ def patch_download_file_for_cancellation():
                     if new_format == 'png': new_compression = None
 
                     from PIL import Image
-                    with Image.open(file_location) as im:
+                    with Image.open(part) as im:
                         # JPEG has no alpha or palette: flatten such covers onto white first
                         if new_format == 'jpeg' and (im.mode in ('RGBA', 'LA', 'PA', 'P') or 'transparency' in im.info):
                             im = im.convert('RGBA')
@@ -12108,21 +12109,15 @@ def patch_download_file_for_cancellation():
                             background.paste(im, mask=im.getchannel('A'))
                             im = background
                         im = im.resize((new_resolution, new_resolution), Image.Resampling.BICUBIC)
-                        im.save(file_location, new_format, quality=new_compression)
-
-            except KeyboardInterrupt:
-                if os.path.isfile(file_location):
-                    print(f'\tDeleting partially downloaded file "{str(file_location)}"')
-                    utils_module.silentremove(file_location)
-                raise KeyboardInterrupt
-            except DownloadCancelledError:
-                if os.path.isfile(file_location):
-                    print(f'\tDeleting partially downloaded file due to cancellation: "{str(file_location)}"')
+                        im.save(part, new_format, quality=new_compression)
+                put_in_place(part, file_location)
+            finally:
+                data.close()
+                if os.path.isfile(part):
                     try:
-                        os.remove(file_location)
-                    except:
+                        os.remove(part)
+                    except OSError:
                         pass
-                raise
             return file_location
         utils_module.download_file = cancellable_download_file
         # The core binds download_file once at import (`from utils.utils import *`). If it was
@@ -12135,7 +12130,11 @@ def patch_download_file_for_cancellation():
         try:
             from orpheus import music_downloader as _core_downloader
             from orpheus.music_downloader import Downloader
-            from hires import failure_reason
+            from hires import failure_reason, file_download
+            try:
+                file_download.keep_going_without_extras(_core_downloader, DownloadCancelledError)
+            except Exception as e:
+                print(f"[Patch Warning] A missing cover can still end an album: {e}")
             # error.txt and the failed list get the real reason instead of "Download failed"
             try:
                 failure_reason.install(
