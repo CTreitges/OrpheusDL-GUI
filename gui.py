@@ -8561,6 +8561,10 @@ def load_settings():
         if current_settings.get("globals", {}).get("advanced", {}).get("debug_mode", False):
             print("File read successfully.")
 
+        # Settings of somebody who used the core without this app.
+        from hires import core_settings
+        core_settings.take_over(core_settings.stored_globals(file_settings))
+
         # One-off: existing installs still carry the old numbered default, and
         # changing the default alone would never reach them.
         if migrate_track_filename_format(file_settings):
@@ -12807,6 +12811,8 @@ def run_download_in_thread(orpheus, url, output_path, gui_settings, search_resul
                 elif fresh_global_settings.get("advanced",{}).get("conversion_flags",{}).get("mp3",{}).get("qscale:a"):
                     cleaned_mp3_flags = {"qscale:a": fresh_global_settings["advanced"]["conversion_flags"]["mp3"]["qscale:a"]}
                     downloader_settings["advanced"]["conversion_flags"]["mp3"] = cleaned_mp3_flags
+        from hires import core_settings
+        core_settings.add_conversion(downloader_settings)
 
         # Prefer GUI session quality: `orpheus.settings` can lag after save (Orpheus rewrites
         # settings.json in update_module_storage() but does not replace self.settings). Search

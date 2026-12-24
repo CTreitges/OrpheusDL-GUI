@@ -1,4 +1,4 @@
-"""Keep the app's settings in settings.json when the core starts.
+"""Keep the app's settings in settings.json and hand them to the core where it looks for them.
 
 At every start the core writes settings.json anew and leaves out every key it
 does not know (``Orpheus.update_module_storage``). That hits settings only the
@@ -8,17 +8,46 @@ section, such as the conversion settings: saved, but gone after a restart.
 The core is not part of this repo, so gui.py calls :func:`keep_settings` before
 it starts the core. The core then writes all of them itself: one write, no second
 copy of a file that holds sign-ins.
+
+The app keeps its settings under "advanced", where the core of release
+v2.0.3-hires.17 (d8f339e) reads them too. The current core reads some of them
+elsewhere (since OrpheusDL 1a914a1 and 4dbf612, August 2026) and fills those
+places with its own defaults, so what the app has stored always leads:
+:func:`add_conversion` for a download, :func:`keep_settings` for
+"Disable Subscription Checks", which the core reads when it loads a module.
+Only what the app has never stored is taken from there (:func:`take_over`).
 """
 
 from __future__ import annotations
 
 from hires.existing_files import SETTING, skip_existing
 
+SUBSCRIPTION = "disable_subscription_checks"
+#: "advanced" in the app, "codec_conversion" in the current core.
+CONVERSION = (
+    "codec_conversions", "conversion_flags", "conversion_keep_original", "ffmpeg_path", "enable_undesirable_conversions",
+)
+
 
 def stored_globals(settings) -> dict:
     """The "global" part of what is in settings.json; empty if the file holds something else."""
     stored = settings.get("global") if isinstance(settings, dict) else None
     return stored if isinstance(stored, dict) else {}
+
+
+def take_over(stored) -> None:
+    """Fill what is missing under "advanced" from the places of the current core.
+
+    Somebody who used that core without this app has the choice only there. The
+    app's default would replace it: "keep original" off, and the original is gone.
+    """
+    advanced = stored.setdefault("advanced", {})
+    for section, keys in (("codec_conversion", CONVERSION), ("general", (SUBSCRIPTION,))):
+        there = stored.get(section)
+        if isinstance(there, dict) and isinstance(advanced, dict):
+            for key in keys:
+                if key in there:
+                    advanced.setdefault(key, there[key])
 
 
 def keep_settings(orpheus_class) -> None:
@@ -34,6 +63,10 @@ def keep_settings(orpheus_class) -> None:
     def update_module_storage(self, *args, **kwargs):
         stored = stored_globals(self.settings)
         known = self.default_global_settings
+        take_over(stored)
+        advanced = stored["advanced"]
+        if SUBSCRIPTION in known.get("general", {}) and isinstance(advanced, dict) and SUBSCRIPTION in advanced:
+            stored.setdefault("general", {})[SUBSCRIPTION] = bool(advanced[SUBSCRIPTION])
         for section, values in stored.items():
             if isinstance(values, dict):
                 for key, value in values.items():
@@ -43,3 +76,12 @@ def keep_settings(orpheus_class) -> None:
 
     update_module_storage._keeps_settings = True
     orpheus_class.update_module_storage = update_module_storage
+
+
+def add_conversion(downloader_settings) -> None:
+    """Put the app's conversion settings also where the current core reads them.
+
+    Without them it converts as in its own defaults and deletes the original.
+    """
+    advanced = downloader_settings["advanced"]
+    downloader_settings.setdefault("codec_conversion", {}).update({key: advanced[key] for key in CONVERSION})

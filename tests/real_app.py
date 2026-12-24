@@ -103,7 +103,10 @@ class App:
         (module / "interface.py").write_text(
             "from utils.models import *\n"
             "module_information = ModuleInformation(service_name='Standin', module_supported_modes=ModuleModes.download,\n"
-            "                                       flags=ModuleFlags.hidden, netlocation_constant='standin')\n",
+            "                                       flags=ModuleFlags.hidden, netlocation_constant='standin')\n"
+            "class ModuleInterface:\n"
+            "    def __init__(self, controller):\n"
+            "        self.options = controller.orpheus_options\n",
             encoding="utf-8",
         )
         self.tree = ast.parse((REPO / "gui.py").read_text(encoding="utf-8"))
@@ -115,6 +118,7 @@ class App:
             "_DATA_DIR": str(core_folder), "_SCRIPT_DIR": str(core_folder), "_AMAZON_MUSIC_HIDDEN_CRED_KEYS": (),
             "find_system_ffmpeg": lambda: (False, None), "_repair_ffmpeg_path_in_settings": lambda *_a, **_k: None,
             "show_centered_messagebox": self._no_message, "initialize_orpheus": lambda: None,
+            "gui_settings": None, "search_result_data": None,
         }
         self.run([n for n in self.tree.body
                   if isinstance(n, ast.FunctionDef) and n.name in _FUNCTIONS
@@ -123,8 +127,20 @@ class App:
                        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "DEFAULT_SETTINGS"
                        and isinstance(n.value, ast.Dict) and len(n.value.keys) >= 2)])
         run_download = next(n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_download_in_thread")
-        self._merge = next(n for n in ast.walk(run_download)
-                           if isinstance(n, ast.For) and getattr(n.target, "id", "") == "section_key")
+        self._merge = self._statements(run_download, "section_key", "parsed_url")
+
+    @staticmethod
+    def _statements(function, first, end):
+        """From the loop over ``first`` up to (not including) the line that sets ``end``."""
+        def sets(node, name):
+            return isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name
+
+        for block in ast.walk(function):
+            body = getattr(block, "body", None)
+            for i, node in enumerate(body if isinstance(body, list) else []):
+                if isinstance(node, ast.For) and getattr(node.target, "id", "") == first:
+                    return body[i:next(j for j in range(i, len(body)) if sets(body[j], end))]
+        raise AssertionError(f"no loop over {first} in {function.name}")
 
     @staticmethod
     def _no_message(title, message, *_args, **_kwargs):
@@ -154,7 +170,7 @@ class App:
         """What a download gets: the settings the core has read, merged like in run_download_in_thread."""
         self.names.update(fresh_global_settings=stored, downloader_settings={},
                           all_section_keys=set(stored) | set(self.defaults))
-        self.run([self._merge])
+        self.run(self._merge)
         return self.names["downloader_settings"]
 
     def save(self, changes=None):
