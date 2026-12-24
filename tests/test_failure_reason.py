@@ -13,8 +13,13 @@ for error.txt and for the failed-tracks list of gui.py.
 from __future__ import annotations
 
 import ast
+import functools
+import queue
+import re
 import sys
 import threading
+import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -142,8 +147,11 @@ class TestFailedListReason:
         assert got == {i: reasons[i] for i in range(4)}
         assert sorted(core.error_log) == sorted((f"t{i}", reasons[i]) for i in range(4))
 
-    def test_multi_line_reason_of_the_core_stays_one_list_line(self, core):
+    def test_multi_line_reason_of_the_core_stays_one_list_line(self):
         """Review PR #13: track_info.error with a newline must not split the list line."""
+        cls = make_core_class()
+        fr.install(cls)
+        core = cls()
         fr.reset()
         core._log_track_download_error(reason="Track unavailable\nregion locked in DE", track_id="t1")
         assert core.error_log == [("t1", "Track unavailable\nregion locked in DE")]
@@ -211,3 +219,286 @@ class TestGuiWiring:
             and node.args[0].id == "Downloader"
         ]
         assert len(calls) == 1
+
+
+# --- gui.py for real: its patch around a core shaped like the current one, and its log reader ---
+
+UNAVAILABLE = "This song is unavailable."
+NOT_AVAILABLE = "Not available (unstreamable, removed, or region-locked)"
+
+GUI_FUNCTIONS = {
+    "_clear_failed_tracks",
+    "_add_failed_track",
+    "_note_single_track",
+    "_detect_failed_track_from_log",
+    "update_log_area",
+    "patch_download_file_for_cancellation",
+}
+GUI_VARIABLES = {
+    "_failed_tracks_session",
+    "_current_download_track_name",
+    "_failed_track_waits_for_reason",
+    "_concurrent_failed_names",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _gui_code():
+    """The functions and variables of the failed list, compiled once (gui.py has 23,000 lines)."""
+    body = [
+        node
+        for node in ast.parse(GUI_PY.read_text(encoding="utf-8")).body
+        if (isinstance(node, ast.FunctionDef) and node.name in GUI_FUNCTIONS)
+        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in GUI_VARIABLES)
+    ]
+    return compile(ast.Module(body=body, type_ignores=[]), str(GUI_PY), "exec")
+
+
+class FakeService:
+    def __init__(self, names):
+        self.names = names
+
+    def get_track_info(self, track_id, _quality, _codecs, **_kwargs):
+        return types.SimpleNamespace(name=self.names[track_id], artists=[])
+
+
+def _fake_core_modules(monkeypatch, outcomes, names):
+    """``outcomes[track_id]``: (value download_track returns, reason, how far it gets).
+
+    How far: True = title line printed, False = refused after the track info came ("not streamable"),
+    None = not even the track info came (login, network, rate limit).
+    """
+
+    class Downloader:
+        def __init__(self):
+            self.service = FakeService(names)
+            self.global_settings = {
+                "general": {"download_quality": "hifi"},
+                "codecs": {"spatial_codecs": False, "proprietary_codecs": False},
+            }
+            self.oprinter = Oprinter()
+            self.error_log = []
+            self.lines = queue.Queue()  # replaced by the GUI's queue
+
+        def print(self, message, drop_level=0):
+            self.lines.put(f"{message}\n")
+
+        def _log_track_download_error(self, reason, track_id=None, track_info=None, **kwargs):
+            self.error_log.append((track_id, reason))
+
+        def download_track(self, track_id, verbose=True):
+            value, reason, header = outcomes[track_id]
+            show = self.print if verbose else (lambda *a, **k: None)
+            if header:
+                show(f"=== Downloading track {names[track_id]} ({track_id}) ===")
+            if value is None or value in (UNAVAILABLE, "RATE_LIMITED"):
+                show("=== ❌ Track failed ===")
+                if value != "RATE_LIMITED":
+                    info = None if header is None else types.SimpleNamespace(name=names[track_id])
+                    self._log_track_download_error(reason=reason, track_id=track_id, track_info=info)
+            else:
+                show("=== ✅ Track completed ===")
+            return value
+
+        def _concurrent_download_tracks(self, *args, **kwargs):
+            raise AssertionError("gui.py replaces this method")
+
+    class Oprinter:
+        printed = []
+
+        def oprint(self, message, drop_level=0):
+            self.printed.append(message)
+
+    models = types.ModuleType("utils.models")
+    models.Oprinter = Oprinter
+    models.QualityEnum = {"HIFI": 1}
+    models.CodecOptions = lambda **kwargs: kwargs
+    throttle = types.ModuleType("utils.tidal_throttle")
+    throttle.resolve_tidal_throttle = lambda *a: None
+    throttle.TidalInterTrackGateSync = throttle.RequestsPerMinuteLimiterSync = None
+    utils_utils = types.ModuleType("utils.utils")
+    utils_utils.download_file = lambda *a, **k: None
+    utils_package = types.ModuleType("utils")
+    utils_package.utils = utils_utils
+    core = types.ModuleType("orpheus.music_downloader")
+    core.Downloader = Downloader
+    core.simplify_error_message = simplify
+    orpheus_package = types.ModuleType("orpheus")
+    orpheus_package.music_downloader = core
+    for module in (models, throttle, utils_utils, utils_package, core, orpheus_package):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    return Downloader
+
+
+class Gui:
+    """The failed list of gui.py: a download fills the queue, update_log_area reads it."""
+
+    def __init__(self, monkeypatch, outcomes, names):
+        downloader_cls = _fake_core_modules(monkeypatch, outcomes, names)
+        self.ns = {
+            "re": re,
+            "queue": queue,
+            "time": time,
+            "output_queue": queue.Queue(),
+            "_download_cancelled": False,
+            "_pause_countdown_line_start": None,
+            "_refresh_failed_panel": lambda: None,
+            "_show_ffmpeg_download_progress": lambda: None,
+            "_open_pending_ffmpeg_warning": lambda app: None,
+            "_open_pending_init_ui": lambda app: None,
+            "_maybe_auto_open_qobuz_auth_url": lambda msg: None,
+            "log_to_textbox": lambda text, error=False: self.log.append(text),
+            "app": None,
+        }
+        self.log = []
+        exec(_gui_code(), self.ns)
+        self.ns["patch_download_file_for_cancellation"]()
+        self.downloader = downloader_cls()
+        self.downloader.lines = self.ns["output_queue"]
+
+    def concurrent(self, track_ids):
+        args = [{"track_id": track_id} for track_id in track_ids]
+        return self.downloader._concurrent_download_tracks(track_ids, args, 2)
+
+    def failed_list(self):
+        while not self.ns["output_queue"].empty():
+            self.ns["update_log_area"]()
+        return self.ns["_failed_tracks_session"]
+
+
+OK = ("/music/ok.flac", None, True)
+
+
+class TestUnavailableTrack:
+    def test_counts_as_failed_with_concurrent_downloads(self, monkeypatch):
+        gui = Gui(
+            monkeypatch,
+            {"1": OK, "2": (UNAVAILABLE, NOT_AVAILABLE, True)},
+            {"1": "Here", "2": "Gone"},
+        )
+        results = sorted(gui.concurrent(["1", "2"]), key=lambda r: r[0])
+
+        assert results[0] == (0, "/music/ok.flac", None)
+        assert results[1][:2] == (1, None)
+        assert str(results[1][2]) == NOT_AVAILABLE
+        assert gui.failed_list() == [("Gone", NOT_AVAILABLE)]
+        assert not any("✓ Gone" in line for line in gui.log)
+        assert gui.downloader.oprinter.printed[-1] == "2 tracks processed! (1 downloaded, 1 failed)"
+
+
+class TestTitleWithColon:
+    @pytest.mark.parametrize(
+        "title, reason",
+        [
+            ("Mission: Impossible", "ffmpeg failed"),
+            ("Mission: Impossible", "ffmpeg failed: code 1"),
+            ("Act 1: Scene 2: Finale", "Network/connection error"),
+            ("Plain title", "ffmpeg failed: code 1"),
+        ],
+    )
+    def test_title_and_reason_stay_apart(self, monkeypatch, title, reason):
+        gui = Gui(monkeypatch, {"1": (None, reason, True)}, {"1": title})
+        gui.concurrent(["1"])
+        assert gui.failed_list() == [(title, reason)]
+
+    def test_line_of_an_unknown_name_is_split_at_the_first_colon(self):
+        assert fr.split_failed_entry("Song: code: 1", set()) == ("Song", "code: 1")
+        assert fr.split_failed_entry("Song", set()) == ("Song", "")
+        assert fr.split_failed_entry("Song:", set()) == ("Song", "")
+        assert fr.split_failed_entry("A: B:", {"A: B"}) == ("A: B", "")
+
+    def test_names_are_forgotten_with_the_list(self, monkeypatch):
+        gui = Gui(monkeypatch, {"1": (None, "ffmpeg failed", True)}, {"1": "A: B"})
+        gui.concurrent(["1"])
+        assert gui.failed_list()
+        gui.ns["_clear_failed_tracks"]()
+        assert gui.failed_list() == []
+        assert not gui.ns["_concurrent_failed_names"]
+
+
+class TestSingleTrackReason:
+    @pytest.mark.parametrize(
+        "outcome, reason",
+        [
+            ((None, "ffmpeg failed: code 1", True), "ffmpeg failed: code 1"),
+            ((UNAVAILABLE, NOT_AVAILABLE, True), NOT_AVAILABLE),
+            (("RATE_LIMITED", None, True), "Rate limited"),
+        ],
+    )
+    def test_failed_list_names_the_reason(self, monkeypatch, outcome, reason):
+        gui = Gui(monkeypatch, {"1": outcome}, {"1": "Song"})
+        assert gui.downloader.download_track("1") == outcome[0]
+        assert gui.failed_list() == [("Song", reason)]
+        assert not any(isinstance(line, tuple) for line in gui.log)
+
+    def test_track_that_fails_before_its_header_gets_its_own_name(self, monkeypatch):
+        """The core refuses it before "=== Downloading track": the last name seen is the track before it."""
+        gui = Gui(
+            monkeypatch,
+            {"1": OK, "2": (None, "is not streamable", False)},
+            {"1": "Good song", "2": "Refused song"},
+        )
+        gui.downloader.download_track("1")
+        gui.downloader.download_track("2")
+        assert gui.failed_list() == [("Refused song", "is not streamable")]
+
+    @pytest.mark.parametrize(
+        "outcome, reason",
+        [((None, "HTTP Error 500", None), "HTTP Error 500"), (("RATE_LIMITED", None, None), "Rate limited")],
+    )
+    def test_track_without_any_info_is_not_listed_as_the_track_before(self, monkeypatch, outcome, reason):
+        """Review PR #23: the finished track before it got the reason of the failed one."""
+        gui = Gui(monkeypatch, {"1": OK, "42": outcome}, {"1": "Good song", "42": "never known"})
+        gui.downloader.download_track("1")
+        gui.downloader.download_track("42")
+        assert gui.failed_list() == [("Track 42", reason)]
+
+    def test_list_says_what_error_txt_says(self, monkeypatch):
+        """Review PR #23: the raw exception text can hold an address with a token."""
+        raw = "Network error\nurl: /gateway?api_token=secret-0815"
+        gui = Gui(monkeypatch, {"1": (None, raw, True)}, {"1": "Song"})
+        gui.downloader.download_track("1")
+        gui.concurrent(["1"])
+        assert gui.failed_list() == [("Song", "Network error")] * 2
+
+    def test_title_and_reason_stay_one_short_line(self, monkeypatch):
+        gui = Gui(monkeypatch, {"1": (None, "x" * 5000, True)}, {"1": "Two\nlines"})
+        gui.downloader.download_track("1")
+        [(name, reason)] = gui.failed_list()
+        assert name == "Two lines"
+        assert len(reason) == fr.MAX_LISTED and reason.endswith("...")
+
+    @pytest.mark.parametrize(
+        "track_id, name",
+        [
+            ("42", "Track 42"),
+            ({"id": 42}, "Track 42"),
+            (types.SimpleNamespace(id="42"), "Track 42"),
+            ("{'id': '42', 'title': 'x'}", "Unknown track"),
+            ("%7B%27id%27%3A%2042%7D", "Unknown track"),
+            (None, "Unknown track"),
+        ],
+    )
+    def test_name_until_the_title_is_known(self, track_id, name):
+        assert fr.track_start(track_id).name == name
+
+    def test_every_track_keeps_its_own_reason(self, monkeypatch):
+        gui = Gui(
+            monkeypatch,
+            {"1": (None, "reason 1", True), "2": OK, "3": (None, "reason 3", True)},
+            {"1": "One", "2": "Two", "3": "Three"},
+        )
+        for track_id in ("1", "2", "3"):
+            gui.downloader.download_track(track_id)
+        assert gui.failed_list() == [("One", "reason 1"), ("Three", "reason 3")]
+
+    def test_finished_track_puts_nothing_into_the_list(self, monkeypatch):
+        gui = Gui(monkeypatch, {"1": OK}, {"1": "Song"})
+        gui.downloader.download_track("1")
+        assert gui.failed_list() == []
+
+    def test_reason_without_a_banner_changes_no_entry(self, monkeypatch):
+        gui = Gui(monkeypatch, {}, {})
+        gui.ns["_add_failed_track"]("Concurrent", "its own reason")
+        gui.ns["output_queue"].put(fr.TrackFailure("Other", "other reason"))
+        assert gui.failed_list() == [("Concurrent", "its own reason")]
