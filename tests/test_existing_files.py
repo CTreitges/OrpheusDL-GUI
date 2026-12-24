@@ -1,8 +1,9 @@
 """A track that is already there must survive a failed download (hires/existing_files.py).
 
 The first half downloads with the real core (bascurtiz/OrpheusDL at CORE_COMMIT)
-into a temp folder, once with and once without the protection. In CI a missing
-core or package is a failure; elsewhere these tests skip.
+and gui.py's own download function into a temp folder, once with and once
+without the protection. In CI a missing core or package is a failure; elsewhere
+these tests skip.
 """
 
 import ast
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -66,7 +68,10 @@ def unprotected(core_folder, tmp_path_factory):
     return _run(core_folder, tmp_path_factory.mktemp("without"), "without")
 
 
-FAILED_DOWNLOADS = ["cut", "small", "not_found", "temp_file_broken", "retry_cut", "retry_cut_switch_off"]
+FAILED_DOWNLOADS = [
+    "cut", "small", "page", "not_found", "forbidden", "not_found_without_page", "temp_file_broken", "retry_cut",
+    "retry_cut_switch_off",
+]
 
 
 @pytest.mark.parametrize("case", FAILED_DOWNLOADS)
@@ -76,9 +81,9 @@ def test_a_failed_download_leaves_the_existing_file(protected, case):
 
 
 @pytest.mark.parametrize("case", FAILED_DOWNLOADS)
-def test_the_core_alone_loses_the_existing_file(unprotected, case):
+def test_without_the_protection_the_existing_file_is_lost(unprotected, case):
     """Why this is needed; if this fails, the core has its own protection by now."""
-    assert unprotected[case]["track"] == "none", unprotected[case]
+    assert unprotected[case]["track"] != "old", unprotected[case]
 
 
 @pytest.mark.parametrize("case", ["full", "temp_file", "retry_full", "switch_on_no_file"])
@@ -93,13 +98,20 @@ def test_existing_files_are_skipped_without_loading(protected, case):
     assert (protected[case]["track"], protected[case]["loaded"]) == ("old", 0)
 
 
-def test_the_core_alone_ignores_the_switch_of_the_app(unprotected):
+def test_without_the_protection_the_switch_of_the_app_does_nothing(unprotected):
     assert (unprotected["switch_on"]["track"], unprotected["switch_on"]["loaded"]) == ("new", 1)
 
 
-def test_a_failed_first_download_leaves_no_broken_track(protected):
+@pytest.mark.parametrize("case", ["no_file_cut", "no_file_not_found"])
+def test_a_failed_first_download_leaves_no_broken_track(protected, case):
     """With the switch on, a half file would count as complete in the next run."""
-    assert protected["no_file_cut"]["track"] == "none"
+    assert protected[case]["track"] == "none"
+
+
+def test_the_message_names_the_status_but_not_the_address(protected):
+    """The address can hold a token."""
+    output = protected["not_found"]["output"]
+    assert "status 404" in output and "127.0.0.1" not in output and "/missing" not in output
 
 
 # -- Without the core --------------------------------------------------------
@@ -186,6 +198,46 @@ def test_a_file_that_cannot_be_replaced_stays(track, monkeypatch):
     assert [p.name for p in track.parent.iterdir()] == ["Song.flac"]
 
 
+@pytest.mark.parametrize("start", [b"<!DOCTYPE html>", b"\r\n <HTML>", b"\xef\xbb\xbf<?xml ", b'{"error": '])
+def test_a_page_is_no_track(track, start):
+    core = FakeCore(_writes(start + NEW))
+    core.Downloader()._prepare_track_download_path(str(track))
+    with pytest.raises(OSError, match="page instead of the track"):
+        core.download_file("u", str(track))
+    assert track.read_bytes() == OLD
+
+
+def test_the_status_counts_only_for_tracks(track):
+    """The core does not catch every failed cover or booklet, so these stay as they are."""
+    def fetch(url, file_location, **kwargs):
+        existing_files.check_response(types.SimpleNamespace(status_code=404))
+        Path(file_location).write_bytes(NEW)
+        return file_location
+
+    core = FakeCore(fetch)
+    cover = track.with_name("cover.jpg")
+    assert core.download_file("u", str(cover)) == str(cover)
+    core.Downloader()._prepare_track_download_path(str(track))
+    with pytest.raises(OSError, match="status 404"):
+        core.download_file("u", str(track))
+    assert core.download_file("u", str(cover)) == str(cover), "the check must end with the track"
+
+
+def test_parts_of_a_closed_app_are_removed_later(track):
+    """Only our own names, and only when no running download can own them."""
+    names = {".~0123abcd.part": True, ".~4567abcd.part": False, "Song.part": True, ".~0123abcd.part.flac": True}
+    for name, old in names.items():
+        path = track.with_name(name)
+        path.write_bytes(b"x")
+        if old:
+            os.utime(path, (time.time() - 90000,) * 2)
+    core = FakeCore(_writes(NEW))
+    core.Downloader()._prepare_track_download_path(str(track))
+    core.download_file("u", str(track))
+    assert sorted(p.name for p in track.parent.iterdir()) == sorted(
+        {"Song.flac", ".~4567abcd.part", "Song.part", ".~0123abcd.part.flac"})
+
+
 def test_covers_and_other_files_are_loaded_as_before(track):
     """Only the track the core has just prepared, and only once."""
     calls = []
@@ -252,10 +304,28 @@ def test_the_switch_counts_wherever_it_is_and_its_absence_means_skip(settings, s
 # -- Wiring ------------------------------------------------------------------
 
 
-def test_gui_installs_the_protection_after_its_own_download_function():
+def test_gui_installs_the_protection_before_every_download():
+    """Outside any try of its own: if it fails, no download starts."""
     source = (REPO / "gui.py").read_text(encoding="utf-8")
-    own = source.index("_loaded_core.download_file = cancellable_download_file")
-    assert source.index("existing_files.install(_core_downloader)") > own
+    assert source.count(" Downloader(settings=") == 1
+    before = source[:source.index(" Downloader(settings=")].splitlines()
+    assert before[-2] == "        existing_files.install(sys.modules[Downloader.__module__])"
+
+
+@pytest.mark.parametrize("name", ["_prepare_track_download_path", "_skip_existing_files_enabled"])
+def test_a_core_that_cannot_be_wrapped_is_refused(name):
+    downloader = type("Downloader", (), {n: None for n in existing_files.DOWNLOADER_HOOKS if n != name})
+    core = types.SimpleNamespace(Downloader=downloader, download_file=lambda: None, shutil=shutil)
+    with pytest.raises(RuntimeError, match=f"Download not started.*{name}"):
+        existing_files.install(core)
+
+
+def test_an_older_core_without_retries_is_accepted():
+    """The core of release v2.0.3-hires.17 (d8f339e)."""
+    names = [n for n in existing_files.DOWNLOADER_HOOKS if n != "_force_remove_track_file"]
+    downloader = type("Downloader", (), dict.fromkeys(names))
+    existing_files.install(types.SimpleNamespace(Downloader=downloader, download_file=lambda: None, shutil=shutil))
+    assert downloader._keeps_existing
 
 
 def test_gui_loads_tracks_only_through_download_track():

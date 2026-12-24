@@ -12000,6 +12000,8 @@ def patch_download_file_for_cancellation():
             # The certificate check stays on (requests' default): with verify=False anyone on the
             # network path could pose as the download server and read the headers (security audit O-1).
             r = utils_module.r_session.get(url, stream=True, headers=headers)
+            from hires.existing_files import check_response
+            check_response(r)
 
             total = None
             if 'content-length' in r.headers:
@@ -12117,12 +12119,6 @@ def patch_download_file_for_cancellation():
                 )
             except Exception as e:
                 print(f"[Patch Warning] Could not keep download failure reasons: {e}")
-            # An existing track is replaced only by a complete new file
-            try:
-                from hires import existing_files
-                existing_files.install(_core_downloader)
-            except Exception as e:
-                print(f"[Patch Warning] Existing files are not protected: {e}")
             if not hasattr(Downloader, '_original_concurrent_download_tracks'):
                 Downloader._original_concurrent_download_tracks = Downloader._concurrent_download_tracks
 
@@ -12816,6 +12812,10 @@ def run_download_in_thread(orpheus, url, output_path, gui_settings, search_resul
 
         module_controls_dict = orpheus.module_controls
         oprinter = Oprinter()
+        # An existing track is replaced only by a complete new file. Raises if the core
+        # cannot be wrapped; then nothing is downloaded.
+        from hires import existing_files
+        existing_files.install(sys.modules[Downloader.__module__])
         downloader = Downloader(settings=downloader_settings, module_controls=module_controls_dict, oprinter=oprinter, path=output_path, use_ansi_colors=False)
         downloader.full_settings = {
             'global': downloader_settings,

@@ -9,10 +9,12 @@ music is gone. Two things made that worse with the current core:
   nothing and every existing file was deleted and loaded again.
 - On a retry it deletes the file even with the setting on.
 
-The core is not part of this repo, so :func:`install` wraps it at start:
+The core is not part of this repo, so gui.py calls :func:`install` before every
+download. It wraps the core, or raises, and then nothing is downloaded:
 
 - A track is loaded into a ``.part`` file next to its target. Only the complete
   file replaces the old one; if anything fails, the old one stays untouched.
+- An error page is no track, however large it is (:func:`check_response`).
 - The setting counts wherever it is stored. If it is nowhere, files are skipped:
   a setting that moves again must not cost music.
 
@@ -23,8 +25,10 @@ Only ``download_track`` is covered. The core's own parallel download
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import threading
+import time
 import uuid
 
 SETTING = "ignore_existing_files"
@@ -34,6 +38,13 @@ MIN_TRACK_SIZE = 100 * 1024
 #: What install() wraps. hires/core_imports.py stops the release build if the core lacks one.
 DOWNLOADER_HOOKS = ("_skip_existing_files_enabled", "_prepare_track_download_path", "_force_remove_track_file")
 MODULE_HOOKS = ("download_file", "shutil")
+#: Only newer cores have this one (retries, since 413ef77), so an older core works without it.
+NEWER_HOOKS = ("Downloader._force_remove_track_file",)
+
+_PART_NAME = re.compile(r"\.~[0-9a-f]{8}\.part")
+_PART_LEFT_AFTER = 24 * 60 * 60
+#: How error pages start; no audio file does.
+_PAGE_STARTS = (b"<!doctype", b"<html", b"<?xml", b"{")
 
 # One track is handled by one thread from start to end.
 _state = threading.local()
@@ -61,18 +72,51 @@ def missing_hooks(core) -> list[str]:
     ]
 
 
+def check_response(response) -> None:
+    """Raise if the server did not answer with the track; other files are not checked.
+
+    Called by gui.py's download function. Without the address in the text: it can
+    hold a token.
+    """
+    if getattr(_state, "loading", False) and response.status_code >= 400:
+        raise OSError(f"The server answered with status {response.status_code}")
+
+
+def _is_page(path) -> bool:
+    with open(path, "rb") as handle:
+        return handle.read(256).lstrip(b"\xef\xbb\xbf \t\r\n").lower().startswith(_PAGE_STARTS)
+
+
+def _remove_old_parts(folder) -> None:
+    """Parts that stayed when the app was closed during a download."""
+    try:
+        with os.scandir(folder) as entries:
+            old = [e.path for e in entries if _PART_NAME.fullmatch(e.name) and e.is_file(follow_symlinks=False)
+                   and time.time() - e.stat(follow_symlinks=False).st_mtime > _PART_LEFT_AFTER]
+        for path in old:
+            os.remove(path)
+    except OSError:
+        pass
+
+
 def _load_and_replace(target, load):
     """Let ``load`` fill a file next to ``target``, then put it in place."""
-    part = os.path.join(os.path.dirname(os.path.abspath(target)), f".{uuid.uuid4().hex[:12]}.part")
+    folder = os.path.dirname(os.path.abspath(target))
+    _remove_old_parts(folder)
+    part = os.path.join(folder, f".~{uuid.uuid4().hex[:8]}.part")
+    _state.loading = True
     try:
         if not load(part):
             return None
+        if _is_page(part):
+            raise OSError("The server sent a page instead of the track")
         size = os.path.getsize(part)
         if size < MIN_TRACK_SIZE and os.path.isfile(target):
             raise OSError(f"The new file is too small ({size:,} bytes), the existing file stays")
         os.replace(part, target)
         return target
     finally:
+        _state.loading = False
         if os.path.isfile(part):
             try:
                 os.remove(part)
@@ -106,7 +150,17 @@ def _wants_again(path) -> bool:
 
 
 def install(core) -> None:
-    """Wrap the module ``orpheus.music_downloader``. Safe to call again."""
+    """Wrap the module ``orpheus.music_downloader``. Safe to call again.
+
+    Raises RuntimeError if this core cannot be wrapped: better no download than
+    one that deletes music.
+    """
+    missing = [name for name in missing_hooks(core) if name not in NEWER_HOOKS]
+    if missing:
+        raise RuntimeError(
+            "Download not started: this version of the OrpheusDL core could delete existing files "
+            f"(missing: {', '.join(missing)})."
+        )
     downloader = core.Downloader
 
     if not getattr(core.download_file, "_keeps_existing", False):

@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
     name: pytest (${{ matrix.os }} / py${{ matrix.python }})
@@ -18,6 +21,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false  # the tests run code of the core
 
       - uses: actions/setup-python@v5
         with:

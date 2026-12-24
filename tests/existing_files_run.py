@@ -3,9 +3,12 @@
     python existing_files_run.py <core folder> <work folder> <with|without>
 
 Prints one JSON object: what is left in the folder after each case. Real files,
-real HTTP from a server on 127.0.0.1; only the music service is replaced.
+real HTTP from a server on 127.0.0.1, the real core with the real patches of
+gui.py (its own download function); only the music service is replaced.
+"without" leaves out hires/existing_files.py.
 """
 
+import ast
 import contextlib
 import http.server
 import io
@@ -27,17 +30,18 @@ from utils.models import (  # noqa: E402
 
 OLD = b"OLD MUSIC " * 20000
 NEW = b"NEW MUSIC " * 20000
+PAGE = b"<!DOCTYPE html><html>" + b"<p>sorry</p>" * 20000  # larger than the core's limit for broken tracks
 requests_seen = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         requests_seen.append(self.path)
-        body = {"/full": NEW, "/cut": NEW, "/small": b"error page"}.get(self.path)
-        if body is None:
-            self.send_error(404)
-            return
-        self.send_response(200)
+        status, body = {
+            "/full": (200, NEW), "/cut": (200, NEW), "/small": (200, b"error page"), "/page": (200, PAGE),
+            "/forbidden": (403, PAGE), "/not_audio_404": (404, NEW),
+        }.get(self.path, (404, PAGE))
+        self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body[: len(body) // 2] if self.path == "/cut" else body)
@@ -109,6 +113,19 @@ def run(name, source, setting="off", existing=True, **kwargs):
     }
 
 
+def apply_patches_of_the_app():
+    """gui.py cannot be imported (it builds a window), so its patch function runs from the syntax tree."""
+    path = Path(__file__).resolve().parents[1] / "gui.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    patch = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "patch_download_file_for_cancellation")
+    namespace = {"_download_cancelled": False, "DownloadCancelledError": type("DownloadCancelledError", (Exception,), {})}
+    exec(compile(ast.Module(body=[patch], type_ignores=[]), str(path), "exec"), namespace)
+    with contextlib.redirect_stdout(io.StringIO()):
+        namespace["patch_download_file_for_cancellation"]()
+    assert core.download_file.__name__ == "cancellable_download_file"
+
+
+apply_patches_of_the_app()
 if mode == "with":
     from hires import existing_files
 
@@ -121,13 +138,17 @@ for case, args in {
     "full": dict(source="/full"),
     "cut": dict(source="/cut"),
     "small": dict(source="/small"),
+    "page": dict(source="/page"),
     "not_found": dict(source="/missing"),
+    "forbidden": dict(source="/forbidden"),
+    "not_found_without_page": dict(source="/not_audio_404"),
     "temp_file": dict(source="file"),
     "temp_file_broken": dict(source="broken file"),
     "switch_on": dict(source="/full", setting="on"),
     "setting_missing": dict(source="/full", setting="missing"),
     "switch_on_no_file": dict(source="/full", setting="on", existing=False),
     "no_file_cut": dict(source="/cut", existing=False),
+    "no_file_not_found": dict(source="/missing", existing=False),
     "retry_full": dict(source="/full", setting="on", force_redownload=True),
     "retry_cut": dict(source="/cut", setting="on", force_redownload=True),
     "retry_cut_switch_off": dict(source="/cut", force_redownload=True),
