@@ -128,7 +128,8 @@ cython_debug/
 
 # OrpheusDL-GUI Specific
 temp/
-config/settings.json # IMPORTANT: Ignore settings containing credentials
+# Settings, sign-ins and cookies. A comment behind a pattern would become part of it.
+config/
 
 # OS Specific
 .DS_Store

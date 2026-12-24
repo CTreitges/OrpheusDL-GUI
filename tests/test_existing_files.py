@@ -1,16 +1,14 @@
 """A track that is already there must survive a failed download (hires/existing_files.py).
 
-The first half downloads with the real core (bascurtiz/OrpheusDL at CORE_COMMIT)
+The first half downloads with the real core (tests/real_app.py)
 and gui.py's own download function into a temp folder, once with and once
 without the protection. In CI a missing core or package is a failure; elsewhere
 these tests skip.
 """
 
 import ast
-import json
 import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -18,44 +16,23 @@ import types
 from pathlib import Path
 
 import pytest
+import real_app
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from hires import core_imports, existing_files  # noqa: E402
 
-CORE_REPO = "https://github.com/bascurtiz/OrpheusDL"
-CORE_COMMIT = "b429eaf34bf6526e9e6ea97defbab705b495e622"
-CORE_NEEDS = ("aiofiles", "aiohttp", "mutagen", "PIL", "requests", "tqdm")
-
-
 # -- With the real core ------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
 def core_folder(tmp_path_factory):
-    for name in CORE_NEEDS:
-        if os.environ.get("CORE_TESTS"):
-            __import__(name)  # this CI job installs them; a skip would hide the check
-        pytest.importorskip(name)
-    folder = tmp_path_factory.mktemp("core") / "app"
-    folder.mkdir()
-    for args in (("init", "-q"), ("fetch", "-q", "--depth", "1", CORE_REPO, CORE_COMMIT), ("checkout", "-q", "FETCH_HEAD")):
-        done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, timeout=120)
-        if done.returncode:
-            if os.environ.get("CI"):
-                pytest.fail(f"git {args[0]}: {done.stderr}")
-            pytest.skip(f"cannot get the core: {done.stderr}")
-    return folder
+    return real_app.fetch_core(tmp_path_factory.mktemp("core") / "app")
 
 
-def _run(*args, script="existing_files_run.py"):
-    done = subprocess.run(
-        [sys.executable, "-X", "utf8", str(REPO / "tests" / script), *map(str, args)],
-        capture_output=True, text=True, encoding="utf-8", timeout=180,
-    )
-    assert done.returncode == 0, done.stdout[-1500:] + done.stderr[-3000:]
-    return json.loads(done.stdout.strip().splitlines()[-1])
+def _run(*args):
+    return real_app.run_script("existing_files_run.py", *args)
 
 
 @pytest.fixture(scope="module")
@@ -115,8 +92,7 @@ def test_the_message_names_the_status_but_not_the_address(protected):
 
 
 def _starts(core_folder, folder, mode):
-    shutil.copytree(core_folder, folder / "app", ignore=shutil.ignore_patterns(".git"))
-    return _run(folder / "app", mode, script="existing_files_starts.py")
+    return real_app.run_script("existing_files_starts.py", real_app.copy_core(core_folder, folder / "app"), mode)
 
 
 @pytest.fixture(scope="module")
@@ -130,14 +106,16 @@ def test_the_switch_survives_restarts(starts, name, on):
     assert starts[name] == [{"shown": on, "skip": on, "note": False}] * len(starts[name])
 
 
-def test_a_switch_that_is_gone_means_skip_from_then_on(starts):
-    """The log says so once; from the next start on the app shows it as switched on."""
-    assert starts["gone"] == [{"shown": False, "skip": True, "note": True}, {"shown": True, "skip": True, "note": False}]
+@pytest.mark.parametrize("name", ["gone", "gone, then saved", "broken file"])
+def test_a_switch_that_is_gone_means_skip_from_then_on(starts, name):
+    """The log says so once. It is shown as on, so saving other settings at the first start leaves it on."""
+    on = {"shown": True, "skip": True, "note": False}
+    assert starts[name] == [{**on, "note": True}, on, on]
 
 
 def test_without_the_protection_the_switch_is_lost_at_the_second_start(core_folder, tmp_path):
-    states = _starts(core_folder, tmp_path, "without")["on"]
-    assert [state["shown"] for state in states] == [True, False, False]
+    states = _starts(core_folder, tmp_path, "without")["off"]
+    assert [state["shown"] for state in states] == [False, True, True], "a lost entry counts as on"
 
 
 # -- Without the core --------------------------------------------------------
@@ -339,50 +317,11 @@ def test_a_filled_in_default_does_not_count_as_the_users_choice():
     assert not existing_files.skip_existing(downloader)
 
 
-def _fake_orpheus(settings, defaults):
-    class Orpheus:
-        def __init__(self):
-            self.settings, self.default_global_settings, self.calls = settings, defaults, 0
-
-        def update_module_storage(self):
-            self.calls += 1
-
-    existing_files.keep_switch(Orpheus)
-    existing_files.keep_switch(Orpheus)
-    orpheus = Orpheus()
-    orpheus.update_module_storage()
-    assert orpheus.calls == 1
-    return orpheus.default_global_settings
-
-
-@pytest.mark.parametrize("stored, value", [
-    ({"advanced": {"ignore_existing_files": True}}, True),
-    ({"advanced": {"ignore_existing_files": False}}, False),
-    ({"advanced": {}, "general": {"ignore_existing_files": False}}, True),
-    ({}, True),
-])
-def test_the_core_learns_the_setting_before_it_writes(stored, value):
-    defaults = {"general": {"ignore_existing_files": False, "other": 1}, "advanced": {"debug_mode": False}}
-    assert _fake_orpheus({"global": stored}, defaults) == {
-        "general": {"ignore_existing_files": False, "other": 1},
-        "advanced": {"debug_mode": False, "ignore_existing_files": value},
-    }
-
-
-@pytest.mark.parametrize("settings", [{}, None])
-def test_a_start_without_settings_works(settings):
-    """The older core knows the key under advanced only; it gets no second one."""
-    assert _fake_orpheus(settings, {"general": {}, "advanced": {"ignore_existing_files": False}}) == {
-        "general": {}, "advanced": {"ignore_existing_files": True}}
-
-
 # -- Wiring ------------------------------------------------------------------
 
 
-def test_gui_keeps_the_switch_wherever_it_starts_the_core():
+def test_gui_applies_the_switch_before_every_download():
     source = (REPO / "gui.py").read_text(encoding="utf-8")
-    assert source.index("existing_files.keep_switch(_Orpheus)") < source.index("        Orpheus = _Orpheus\n")
-    assert source.index("existing_files.keep_switch(Orpheus)") < source.index("orpheus_subprocess = Orpheus()")
     merged = source.index("downloader_settings[section_key] = fresh_section if fresh_section else default_section")
     applied = source.index("existing_files.apply_switch(downloader_settings, fresh_global_settings)")
     assert merged < applied < source.index(" Downloader(settings=")

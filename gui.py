@@ -8019,8 +8019,8 @@ def _import_orpheus_modules():
         from orpheus.music_downloader import beauty_format_seconds as _beauty_format_seconds, Downloader as _Downloader
         from utils.models import (ImageFileTypeEnum as _ImageFileTypeEnum, CoverCompressionEnum as _CoverCompressionEnum, Oprinter as _Oprinter, DownloadTypeEnum as _DownloadTypeEnum)
         
-        from hires import existing_files
-        existing_files.keep_switch(_Orpheus)
+        from hires import core_settings
+        core_settings.keep_settings(_Orpheus)
         Orpheus = _Orpheus
         MediaIdentification = _MediaIdentification
         ManualEnum = _ManualEnum
@@ -8552,6 +8552,7 @@ def load_settings():
             print(error_message)
             raise FileNotFoundError(error_message)
 
+    file_settings = {}
     try:
         if current_settings.get("globals", {}).get("advanced", {}).get("debug_mode", False):
             print(f"Directly reading settings from {CONFIG_FILE_PATH}...")
@@ -8680,6 +8681,12 @@ def load_settings():
             "credentials": {},
             "modules": {}
         }
+
+    # A missing entry counts as "on" (hires/core_settings.py), so show it like that:
+    # saving any other setting would write a shown "off" back.
+    from hires import core_settings, existing_files
+    settings["globals"]["advanced"][existing_files.SETTING] = existing_files.skip_existing(
+        core_settings.stored_globals(file_settings))
 
     _repair_ffmpeg_path_in_settings(settings, persist_to_file=True)
 
@@ -20061,8 +20068,8 @@ def run_download_in_subprocess(url, output_path, gui_settings, search_result_dat
         from orpheus.core import Orpheus
         from orpheus.music_downloader import Downloader
         from utils.models import Oprinter
-        from hires import existing_files
-        existing_files.keep_switch(Orpheus)
+        from hires import core_settings
+        core_settings.keep_settings(Orpheus)
         orpheus_subprocess = Orpheus()
         class SubprocessQueueWriter:
             def __init__(self, queue_ref):
