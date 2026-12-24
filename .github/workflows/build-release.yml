@@ -23,8 +23,9 @@ on:
         description: "Update tests: also build Windows as this version (second artifact)"
         required: false
 
+# Read-only by default; only the release job may write (attach binaries).
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Current core from the default branch (no pin since gui.py no longer needs
@@ -41,17 +42,34 @@ env:
   # audible package the module imports.
   AUDIBLE_REPO: https://github.com/CTreitges/orpheusdl-audible
   AUDIBLE_REF: 6ee768015c55f4581477cc2eea323745ef9a3471
+  # Every other module at a fixed commit too (security audit O-4): a clone of
+  # the default branch would ship whatever is there on the day of the build.
+  # These are the commits release v2.0.3-hires.17 was built from. Moving one
+  # on is a deliberate change of the ref here.
+  TIDAL_REPO: https://github.com/bascurtiz/orpheusdl-tidal
+  TIDAL_REF: 90d9e3150c706e812638b6c3a7c2dfb98a3754f9
+  SPOTIFY_REPO: https://github.com/bascurtiz/orpheusdl-spotify
+  SPOTIFY_REF: c64429f3447ce622c999d01cf30a06ca67354989
+  QOBUZ_REPO: https://github.com/bascurtiz/orpheusdl-qobuz
+  QOBUZ_REF: 96cfc4223a7249a6c2a30b92360d2be52be16111
+  DEEZER_REPO: https://github.com/bascurtiz/orpheusdl-deezer
+  DEEZER_REF: 448c814fe5b1c1e8c809783802ef509933a15c27
+  YOUTUBE_REPO: https://github.com/bascurtiz/orpheusdl-youtube
+  YOUTUBE_REF: 0df0caaf42609fcf7d48a0b819a69eee71f5b2c6
+  LIBRESPOT_REF: 683d9e76f91ba7ae03919494dac8d899ca505651
 
 jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - run: pip install pytest requests mutagen
+      - run: pip install pytest==9.2.0 requests==2.34.2 mutagen==1.48.1
       - run: python -m pytest tests/ -v
 
   build:
@@ -74,14 +92,18 @@ jobs:
 
     steps:
       - name: Checkout GUI
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: gui-src
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
+      # System packages (apt, brew) come from the runner image's package
+      # sources and are not pinned; ffmpeg is not bundled on macOS/Linux
+      # (gui.spec), so they only serve the build itself.
       - name: Install system dependencies (Linux)
         if: matrix.label == 'linux'
         run: |
@@ -97,8 +119,10 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 "$ORPHEUS_REPO" app
-          # Which core went into this build, for tracing a broken start.
+          # Which core went into this build, for tracing a broken start: in the
+          # log and as a file in every package (the core is not pinned, #14).
           git -C app log -1 --format='OrpheusDL core %H (%cs) %s'
+          git -C app rev-parse HEAD > app/ORPHEUS_CORE_COMMIT.txt
           # GUI files sit alongside orpheus.py. Use cp rather than rsync:
           # Windows runners have Git Bash but no rsync. Drop the GUI checkout's
           # own .git so it cannot clobber app/.git, and any stray virtualenv --
@@ -109,21 +133,30 @@ jobs:
           cd app
           # Platform modules the GUI expects. TIDAL needs its submodule
           # (mqa_identifier_python) for MQA detection.
-          git clone --depth 1 --recurse-submodules https://github.com/bascurtiz/orpheusdl-tidal   modules/tidal
-          git clone --depth 1 https://github.com/bascurtiz/orpheusdl-spotify                     modules/spotify
-          git clone --depth 1 https://github.com/bascurtiz/orpheusdl-qobuz                       modules/qobuz
-          git clone --depth 1 https://github.com/bascurtiz/orpheusdl-deezer                      modules/deezer
+          # mqa_identifier_python is a plain folder at this ref; the submodule
+          # step only matters if a later ref turns it back into a submodule,
+          # which then follows the commit that ref records.
+          git clone "$TIDAL_REPO" modules/tidal
+          git -C modules/tidal checkout --quiet "$TIDAL_REF"
+          git -C modules/tidal submodule update --init --recursive
+          git clone "$SPOTIFY_REPO" modules/spotify
+          git -C modules/spotify checkout --quiet "$SPOTIFY_REF"
+          git clone "$QOBUZ_REPO" modules/qobuz
+          git -C modules/qobuz checkout --quiet "$QOBUZ_REF"
+          git clone "$DEEZER_REPO" modules/deezer
+          git -C modules/deezer checkout --quiet "$DEEZER_REF"
           git clone "$SOUNDCLOUD_REPO" modules/soundcloud
           git -C modules/soundcloud checkout --quiet "$SOUNDCLOUD_REF"
           grep -q "if i.get('snipped'):" modules/soundcloud/interface.py
-          git clone --depth 1 https://github.com/bascurtiz/orpheusdl-youtube                     modules/youtube
+          git clone "$YOUTUBE_REPO" modules/youtube
+          git -C modules/youtube checkout --quiet "$YOUTUBE_REF"
           git clone "$AUDIBLE_REPO" modules/audiblebooks
           git -C modules/audiblebooks checkout --quiet "$AUDIBLE_REF"
           # Vendored librespot-python: gui.spec bundles vendor/librespot into
           # the frozen app; without it the Spotify module dies at runtime with
           # "No module named librespot". Same recipe as the official
           # installers, including the patched core.py the Spotify module ships.
-          python -m pip install --no-deps --upgrade --target vendor/librespot "git+https://github.com/kokarare1212/librespot-python"
+          python -m pip install --no-deps --upgrade --target vendor/librespot "git+https://github.com/kokarare1212/librespot-python@${LIBRESPOT_REF}"
           cp modules/spotify/librespot/core.py vendor/librespot/librespot/core.py
 
       # The app reads its own version from hires/_build_version.py
@@ -153,10 +186,13 @@ jobs:
       - name: Install Python dependencies
         working-directory: app
         run: |
-          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install --upgrade pip==26.3.1 setuptools==84.2.1 wheel==0.48.0
+          # requirements.txt belongs to the core and moves with it (#14): its
+          # packages, and what they pull in, stay unpinned by that decision.
+          # requirements-gui.txt then sets the GUI packages to their pins.
           pip install -r requirements.txt
           pip install -r requirements-gui.txt
-          pip install pyinstaller
+          pip install pyinstaller==6.22.3 -c build-constraints.txt
 
       # The core is not pinned: fail the build, not the user's start, if it no
       # longer provides a name gui.py imports (hires/core_imports.py).
@@ -167,6 +203,39 @@ jobs:
       - name: Build with PyInstaller
         working-directory: app
         run: pyinstaller gui.spec --noconfirm
+
+      # Audit O-2: the built app itself must refuse a server nobody trusts and
+      # still reach a real HTTPS site (certifi on macOS). hires/tls_selftest.py
+      # answers before any window is built. Not on Windows: the app has no
+      # console there and the check is the same Python code.
+      - name: Check the built app verifies certificates (macOS, Linux)
+        if: matrix.label != 'windows'
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          OPENSSL=openssl
+          if [[ "$RUNNER_OS" == "macOS" ]] && prefix="$(brew --prefix openssl@3 2>/dev/null)" && [[ -x "$prefix/bin/openssl" ]]; then
+            OPENSSL="$prefix/bin/openssl"
+          fi
+          # Valid for 127.0.0.1, so the only flaw is that nobody trusts it.
+          "$OPENSSL" req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 -keyout probe-key.pem -out probe-cert.pem
+          python -c "import http.server as h, ssl; s = h.HTTPServer(('127.0.0.1', 8443), h.SimpleHTTPRequestHandler); c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('probe-cert.pem', 'probe-key.pem'); s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()" &
+          server=$!
+          trap 'kill $server 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            python -c "import socket; socket.create_connection(('127.0.0.1', 8443), 1).close()" 2>/dev/null && break
+            sleep 0.5
+          done
+          if [[ "$RUNNER_OS" == "macOS" ]]; then app="dist/OrpheusDL GUI.app/Contents/MacOS/OrpheusDL_GUI"; else app="dist/OrpheusDL_GUI"; fi
+          ORPHEUS_TLS_SELFTEST="https://127.0.0.1:8443/ https://github.com/" "$app"
+          rm -f probe-key.pem probe-cert.pem
+
+      # The core commit of this build travels with the package (see Assemble).
+      - name: Record the core commit in the package
+        working-directory: app
+        shell: bash
+        run: cp ORPHEUS_CORE_COMMIT.txt dist/
 
       - name: Package (Windows)
         if: matrix.label == 'windows'
@@ -197,13 +266,14 @@ jobs:
           printf 'VERSION = "%s"\n' "$SECOND_VERSION" > hires/_build_version.py
           pyinstaller gui.spec --noconfirm --distpath dist-second
           cp "installer/windows/Update OrpheusDL.cmd" dist-second/
+          cp ORPHEUS_CORE_COMMIT.txt dist-second/
           mkdir -p second
           cd dist-second
           7z a -tzip "../second/${{ matrix.artifact }}.zip" ./*
 
       - name: Upload second version
         if: matrix.label == 'windows' && inputs.second_version != '' && !startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}-second
           path: app/second/${{ matrix.artifact }}.zip
@@ -225,7 +295,7 @@ jobs:
           tar -czf "../${{ matrix.artifact }}.tar.gz" .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -239,13 +309,15 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
       - name: Attach binaries to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: artifacts/**/*
           fail_on_unmatched_files: false

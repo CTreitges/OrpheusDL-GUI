@@ -1,8 +1,10 @@
 # ===========================================================================
-# SSL Certificate Fix - MUST BE AT VERY TOP BEFORE ANY IMPORTS
+# Certificates and start-up probe - MUST BE AT VERY TOP BEFORE ANY IMPORTS
 # ===========================================================================
-# On macOS, bundled Python apps can't verify SSL certificates.
-# This disables SSL verification for bundled apps BEFORE any library is imported.
+# The built macOS app has no certificate store Python's OpenSSL can read.
+# Point it at the certifi bundle shipped inside the app (gui.spec) instead of
+# switching the check off (security audit O-2). Runs before any library that
+# opens connections is imported.
 # ===========================================================================
 import ssl
 import sys as _sys
@@ -12,37 +14,17 @@ import os as _os
 _os.environ['ORPHEUS_GUI'] = '1'
 
 if getattr(_sys, 'frozen', False) and _sys.platform == 'darwin':
-    # Method 1: Patch the default HTTPS context factory
-    ssl._create_default_https_context = ssl._create_unverified_context
-    print("[SSL Fix] Applied ssl._create_unverified_context for macOS bundled app")
-    
-    # Method 2: Patch ssl.SSLContext.wrap_socket to disable verification
-    # This is the LOWEST level - intercepts every SSL socket creation
-    _original_wrap_socket = ssl.SSLContext.wrap_socket
-    
-    def _patched_wrap_socket(self, sock, *args, **kwargs):
-        """Patched wrap_socket that disables SSL verification."""
-        # Force disable verification on this context
-        self.check_hostname = False
-        self.verify_mode = ssl.CERT_NONE
-        return _original_wrap_socket(self, sock, *args, **kwargs)
-    
-    ssl.SSLContext.wrap_socket = _patched_wrap_socket
-    print("[SSL Fix] Patched ssl.SSLContext.wrap_socket to disable verification")
-    
-    # Method 3: Also patch the deprecated ssl.wrap_socket for older code
-    if hasattr(ssl, 'wrap_socket'):
-        _original_ssl_wrap_socket = ssl.wrap_socket
-        
-        def _patched_ssl_wrap_socket(sock, *args, **kwargs):
-            """Patched ssl.wrap_socket that uses unverified context."""
-            if 'ssl_context' not in kwargs:
-                ctx = ssl._create_unverified_context()
-                kwargs['ssl_context'] = ctx
-            return _original_ssl_wrap_socket(sock, *args, **kwargs)
-        
-        ssl.wrap_socket = _patched_ssl_wrap_socket
-        print("[SSL Fix] Patched ssl.wrap_socket (deprecated) to use unverified context")
+    try:
+        import certifi as _certifi
+        _os.environ.setdefault('SSL_CERT_FILE', _certifi.where())
+        print(f"[SSL] Certificates from the bundled certifi: {_os.environ['SSL_CERT_FILE']}")
+    except Exception as _certifi_error:
+        print(f"[SSL] certifi not available, using the system store: {_certifi_error}")
+
+# Release-build probe (build-release.yml): check certificates, report, exit.
+if _os.environ.get('ORPHEUS_TLS_SELFTEST'):
+    from hires import tls_selftest as _tls_selftest
+    _sys.exit(_tls_selftest.run(_os.environ['ORPHEUS_TLS_SELFTEST']))
 # ============================================================================
 
 import os
@@ -12117,6 +12099,12 @@ def patch_download_file_for_cancellation():
                 raise
             return file_location
         utils_module.download_file = cancellable_download_file
+        # The core binds download_file once at import (`from utils.utils import *`). If it was
+        # imported before this patch, replace its own name too, or it keeps the unchecked original.
+        import sys as _patch_sys
+        _loaded_core = _patch_sys.modules.get('orpheus.music_downloader')
+        if _loaded_core is not None and hasattr(_loaded_core, 'download_file'):
+            _loaded_core.download_file = cancellable_download_file
         print("[Patch] Applied cancellable download_file patch.")
         try:
             from orpheus import music_downloader as _core_downloader
@@ -13399,14 +13387,9 @@ def _start_single_download(url_to_download, output_path_final, search_result_dat
     # Spotify (Librespot): needs Spotify Developer credentials + username.
     # Account-suspension warning is shown since downloading from Spotify carries risk.
     if "spotify.com" in url_to_download:
-        spotify_creds = (current_settings.get("credentials") or {}).get("Spotify") or {}
-        missing = []
-        if not (spotify_creds.get("username") or "").strip():
-            missing.append("Username")
-        if not (spotify_creds.get("client_id") or "").strip():
-            missing.append("Client ID")
-        if not (spotify_creds.get("client_secret") or "").strip():
-            missing.append("Client Secret")
+        # Same table the Playlists tab checks before it queues (hires/download_setup.py).
+        from hires.download_setup import missing_download_settings
+        missing = missing_download_settings(current_settings, "Spotify")
         if missing:
             show_centered_messagebox(
                 "Spotify credentials required",

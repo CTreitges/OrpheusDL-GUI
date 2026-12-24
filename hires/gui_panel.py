@@ -768,6 +768,7 @@ def build_tabs(
     youtube_status_provider: Optional[Callable[[], Any]] = None,
     open_settings: Optional[Callable[[str], Any]] = None,
     stop_active: Optional[Callable[[], Any]] = None,
+    download_setup: Optional[Callable[[str], Any]] = None,
     matcher_factory: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[str, Any]:
     """Add the hi-res tabs to an existing CTkTabview.
@@ -794,6 +795,7 @@ def build_tabs(
         dispatch=dispatch,
         output_provider=output_provider,
         matcher_factory=matcher_factory,
+        download_setup=download_setup,
     )
 
     tabs: Dict[str, Any] = {}
@@ -831,8 +833,10 @@ def build_tabs(
             dispatch=dispatch,
             output_provider=output_provider,
             quality_provider=quality_provider,
+            download_setup=download_setup,
         ),
         service="TIDAL" if "TIDAL" in playlist_providers else "",
+        open_settings=open_settings,
     )
 
     tabs["port"] = PortTab(tabview.add("Port"), port_controller)

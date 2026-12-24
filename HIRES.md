@@ -391,14 +391,17 @@ Clicking **My playlists** starts the sign-in automatically if it has not
 happened yet:
 
 1. Your browser opens Spotify's consent page (PKCE, no secret leaves the app).
-2. Spotify redirects to `http://127.0.0.1:8888/callback`, where the app listens
-   once to catch the authorization code. A random `state` is generated per
-   attempt and verified, so a stray page cannot feed the app a code.
+2. Spotify redirects to `http://127.0.0.1:4381/login`, where the app listens
+   once to catch the authorization code. Register exactly this URI in your
+   Spotify app; *Settings → Spotify* offers it for copying. A random `state` is
+   generated per attempt and verified, so a stray page cannot feed the app a
+   code.
 3. The refresh token is written to `config/hires_spotify_tokens.json` with
    `0600` permissions. That file is gitignored — never commit it.
 
-If port 8888 is occupied the app says so instead of hanging. Needs the Client
-ID and Secret from *Settings → Spotify*.
+If the redirect port (4381 by default) is occupied, for example by a sign-in
+that is still waiting, the app says so instead of hanging. Needs the Client ID
+and Secret from *Settings → Spotify*.
 
 ### Matching
 

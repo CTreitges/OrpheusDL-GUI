@@ -214,6 +214,96 @@ def test_download_patch_survives_a_session_it_cannot_adjust(monkeypatch):
     assert download_file.__name__ == "cancellable_download_file"
 
 
+# -- The core really downloads through the checked function (follow-up to O-1) ----
+#
+# The core binds ``download_file`` once, at import: ``from utils.utils import *`` in
+# ``orpheus/music_downloader.py``. Replacing ``utils.utils.download_file`` afterwards does not
+# reach a core that was already imported; it keeps calling the unchecked original.
+
+PLACEHOLDER_CORE = (
+    "from utils.utils import *\n"
+    "\n"
+    "def fetch_cover(url, file_location):\n"
+    "    return download_file(url, file_location)\n"
+)
+
+
+def _run_patch_with_placeholder_core(monkeypatch, tmp_path, core_first):
+    """Runs gui.py's real patch next to a placeholder core and returns that core module."""
+    pytest.importorskip("tqdm")
+    package = tmp_path / "core" / "orpheus"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "music_downloader.py").write_text(PLACEHOLDER_CORE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path / "core"))
+    # setitem first so teardown restores (or removes) the entry; the placeholder never leaks.
+    for name in ("orpheus", "orpheus.music_downloader"):
+        monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.delitem(sys.modules, name)
+
+    with open(GUI_PY, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    patch = next(n for n in tree.body
+                 if isinstance(n, ast.FunctionDef) and n.name == "patch_download_file_for_cancellation")
+    utils_module = types.ModuleType("utils.utils")
+
+    def unchecked_download_file(*_args, **_kwargs):
+        return "unchecked"
+
+    utils_module.download_file = unchecked_download_file
+    utils_module.__all__ = ["download_file"]
+    utils_module.r_session = types.SimpleNamespace(adapters=None)
+    utils_package = types.ModuleType("utils")
+    utils_package.utils = utils_module
+    monkeypatch.setitem(sys.modules, "utils", utils_package)
+    monkeypatch.setitem(sys.modules, "utils.utils", utils_module)
+
+    import importlib
+    core = importlib.import_module("orpheus.music_downloader") if core_first else None
+    namespace = {"_download_cancelled": False, "DownloadCancelledError": DownloadCancelledError}
+    exec(compile(ast.Module(body=[patch], type_ignores=[]), GUI_PY, "exec"), namespace)
+    namespace["patch_download_file_for_cancellation"]()
+    return core or importlib.import_module("orpheus.music_downloader")
+
+
+@pytest.mark.parametrize("core_first", [False, True], ids=["patch-then-core", "core-then-patch"])
+def test_the_core_downloads_through_the_checked_function(monkeypatch, tmp_path, core_first):
+    core = _run_patch_with_placeholder_core(monkeypatch, tmp_path, core_first)
+
+    assert core.download_file.__name__ == "cancellable_download_file"
+
+
+def _main_block(tree):
+    return next(n for n in tree.body
+                if isinstance(n, ast.If) and isinstance(n.test, ast.Compare)
+                and isinstance(n.test.left, ast.Name) and n.test.left.id == "__name__")
+
+
+def _first_call_line(node, name):
+    lines = [c.lineno for c in ast.walk(node)
+             if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == name]
+    return min(lines) if lines else None
+
+
+def test_the_app_patches_the_download_before_it_loads_the_core():
+    """Static guard on gui.py: in the start block the patch runs before the core is loaded.
+
+    It sees direct calls of initialize_orpheus and _import_orpheus_modules only, not an
+    ``import orpheus`` or a helper that loads the core; since the patch also replaces the
+    name in an already loaded core, such a slip stays harmless.
+    """
+    with open(GUI_PY, encoding="utf-8") as handle:
+        main = _main_block(ast.parse(handle.read()))
+
+    patched = _first_call_line(main, "patch_download_file_for_cancellation")
+    core_loaded = [line for line in (_first_call_line(main, "initialize_orpheus"),
+                                     _first_call_line(main, "_import_orpheus_modules")) if line]
+
+    assert patched is not None, "the start block no longer patches the download"
+    assert core_loaded, "the start block no longer loads the core - adjust this guard"
+    assert patched < min(core_loaded), f"patch at gui.py:{patched}, core loaded at gui.py:{min(core_loaded)}"
+
+
 # -- Guard: no place in the app's own code switches the certificate check off ----
 
 OWN_SOURCES = sorted(
@@ -221,16 +311,6 @@ OWN_SOURCES = sorted(
     + glob.glob(os.path.join(REPO, "hires", "*.py"))
     + glob.glob(os.path.join(REPO, "installer", "*.py"))
 )
-
-
-def _macos_bundle_block(tree, source):
-    """Line range of the ``if frozen and darwin`` block at the top of gui.py, or None."""
-    for node in tree.body:
-        if isinstance(node, ast.If):
-            test = ast.get_source_segment(source, node.test) or ""
-            if "frozen" in test and "darwin" in test:
-                return node.lineno, node.end_lineno
-    return None
 
 
 def _is_off(value):
@@ -243,9 +323,6 @@ def _certificate_check_switches(path):
     with open(path, encoding="utf-8") as handle:
         source = handle.read()
     tree = ast.parse(source)
-    # Known exception: the macOS bundle block in gui.py. Whether it stays is an open decision of its own
-    # (finding O-2); it only runs in the built macOS app.
-    skip = _macos_bundle_block(tree, source) if path == GUI_PY else None
     found = []
     for node in ast.walk(tree):
         what = None
@@ -260,7 +337,7 @@ def _certificate_check_switches(path):
             for target in node.targets:
                 if isinstance(target, ast.Attribute) and target.attr in ("verify", "check_hostname"):
                     what = f"{target.attr} = {node.value.value!r}"
-        if what and not (skip and skip[0] <= node.lineno <= skip[1]):
+        if what:
             found.append(f"{os.path.relpath(path, REPO)}:{node.lineno} {what}")
     return found
 
@@ -269,3 +346,89 @@ def test_no_own_code_switches_the_certificate_check_off():
     found = [hit for path in OWN_SOURCES for hit in _certificate_check_switches(path)]
 
     assert found == []
+
+
+# -- The built macOS app keeps the certificate check on (audit O-2) ---------------
+#
+# The head of gui.py runs before any other import. In the built macOS app it used to
+# switch the check off for the whole process; now it points Python's OpenSSL at the
+# certifi bundle inside the app. The head runs here unchanged in a process of its
+# own, with the switches PyInstaller sets on a Mac.
+
+HEAD_PROBE = r"""
+import ast, os, sys
+source = open(sys.argv[1], encoding="utf-8").read()
+body = []
+for node in ast.parse(source).body:
+    if isinstance(node, ast.Import) and [a.name for a in node.names] == ["os"] and node.names[0].asname is None:
+        break  # the head ends at the first plain "import os"
+    body.append(node)
+sys.frozen = True
+sys.platform = "darwin"
+exec(compile(ast.Module(body=body, type_ignores=[]), "gui.py(head)", "exec"), {"__name__": "head"})
+sys.platform = "linux"
+import certifi
+print("SSL_CERT_FILE is certifi:", os.environ.get("SSL_CERT_FILE") == certifi.where())
+import urllib.request
+try:
+    urllib.request.urlopen(sys.argv[2], timeout=5).read()
+    print("urllib: ACCEPTED")
+except Exception as exc:
+    print("urllib: refused", type(exc).__name__)
+"""
+
+
+def _run_head(url, **env):
+    full_env = {k: v for k, v in os.environ.items()
+                if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR", "ORPHEUS_TLS_SELFTEST")}
+    full_env.update(env)
+    return subprocess.run([sys.executable, "-c", HEAD_PROBE, GUI_PY, url], capture_output=True, text=True,
+                          timeout=60, env=full_env, cwd=REPO)
+
+
+def test_g2_macos_kopfblock_laesst_die_zertifikatspruefung_an(https_server):
+    """The head of gui.py, as in the built macOS app, refuses a server nobody trusts."""
+    pytest.importorskip("certifi")
+    url, _cert, _seen = https_server
+    result = _run_head(url + "/login")
+    report = (result.stdout + result.stderr).strip()
+
+    assert "urllib: refused" in report, report
+    assert "ACCEPTED" not in report, report
+
+
+def test_macos_head_points_ssl_at_the_bundled_certifi(https_server):
+    pytest.importorskip("certifi")
+    url, _cert, _seen = https_server
+    report = _run_head(url).stdout
+
+    assert "SSL_CERT_FILE is certifi: True" in report, report
+
+
+def test_tls_selftest_needs_a_refusal_and_a_success(https_server):
+    """The release-build probe: 0 only if the untrusted URL is refused and the trusted one reached."""
+    url, cert, _seen = https_server
+    port = url.rsplit(":", 1)[1]
+    # Same server twice: by IP it matches its certificate, by name ("localhost") it does not.
+    untrusted, trusted = f"https://localhost:{port}/", f"https://127.0.0.1:{port}/"
+    probe = [sys.executable, "-c", "import sys; from hires import tls_selftest; sys.exit(tls_selftest.run(sys.argv[1]))"]
+    env = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+
+    trusting_the_test_cert = subprocess.run(probe + [f"{untrusted} {trusted}"], capture_output=True, text=True,
+                                            timeout=60, cwd=REPO, env={**env, "SSL_CERT_FILE": cert})
+    nothing_trusted = subprocess.run(probe + [f"{untrusted} {trusted}"], capture_output=True, text=True,
+                                     timeout=60, cwd=REPO, env=env)
+    swapped = subprocess.run(probe + [f"{trusted} {untrusted}"], capture_output=True, text=True,
+                             timeout=60, cwd=REPO, env={**env, "SSL_CERT_FILE": cert})
+
+    assert trusting_the_test_cert.returncode == 0, trusting_the_test_cert.stdout
+    assert nothing_trusted.returncode == 1, nothing_trusted.stdout
+    assert swapped.returncode == 1, swapped.stdout
+
+
+def test_gui_runs_the_tls_selftest_before_anything_else():
+    """The probe hook sits in the head, so the built app answers it without building a window."""
+    with open(GUI_PY, encoding="utf-8") as handle:
+        head = handle.read().split("\nimport os\n", 1)[0]
+    assert "ORPHEUS_TLS_SELFTEST" in head
+    assert "tls_selftest" in head

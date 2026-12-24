@@ -372,6 +372,10 @@ HELP: Dict[str, HelpEntry] = {
         text="The service whose playlists are shown: Spotify, TIDAL, YouTube or SoundCloud.",
         recommendation="TIDAL downloads in hi-res; the others at the quality set in Settings.",
     ),
+    "hires.playlists.open_settings": H(
+        text="Appears when a service needs settings before its playlists can be queued; opens them.",
+        recommendation="Fill in the fields it names, then queue the playlist again.",
+    ),
     "hires.playlists.load": H(
         text="Lists your own playlists on the chosen service, where its login allows it.",
         recommendation="Sign in on the Accounts tab first; without a login, paste a link instead.",
