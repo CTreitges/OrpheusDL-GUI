@@ -216,3 +216,14 @@ def test_release_build_checkout_keeps_no_token():
     text = _workflow()
     checkouts = len(re.findall(r"uses: actions/checkout@", text))
     assert checkouts and text.count("persist-credentials: false") == checkouts
+
+
+def test_release_build_checks_the_built_app_refuses_untrusted_certificates():
+    """Audit O-2: the macOS build (and Linux) runs the app's TLS self-test against an untrusted server."""
+    text = _workflow()
+    assert "Check the built app verifies certificates" in text
+    step = text[text.index("Check the built app verifies certificates"):]
+    step = step[:step.index("\n      - ")] if "\n      - " in step else step
+    assert "if: matrix.label != 'windows'" in step, "must run on macOS"
+    assert 'ORPHEUS_TLS_SELFTEST="https://127.0.0.1:8443/ https://' in step
+    assert "OrpheusDL GUI.app/Contents/MacOS/OrpheusDL_GUI" in step
