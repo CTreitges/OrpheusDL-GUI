@@ -11107,7 +11107,10 @@ def _maybe_auto_open_qobuz_auth_url(msg):
             return
 
         url = match.group(0).rstrip(').,;\'"')
-        if 'auth.qobuz.com' not in url.lower():
+        # Titles and error texts of the services end up in these lines too, so only the
+        # exact host counts. netloc also holds "user@", a port or a backslash trick.
+        parts = urlparse(url)
+        if parts.scheme != 'https' or parts.netloc.lower() != 'auth.qobuz.com':
             return
 
         if _last_auto_opened_qobuz_auth_url == url:
@@ -12147,6 +12150,7 @@ def patch_download_file_for_cancellation():
                 failure_reason.install(
                     Downloader, simplify=getattr(_core_downloader, 'simplify_error_message', None)
                 )
+                failure_reason.clean_simplifier(_core_downloader)
             except Exception as e:
                 print(f"[Patch Warning] Could not keep download failure reasons: {e}")
             if not hasattr(Downloader, '_original_concurrent_download_tracks'):
@@ -12239,6 +12243,13 @@ def patch_download_file_for_cancellation():
                 try:
                     progress_queue = queue.Queue()
 
+                    def shown_error(error):
+                        """The raw text can hold an address with a sign-in code and be of any length.
+
+                        Not simplified: "503 Service Unavailable" would become "Not available (404)".
+                        """
+                        return Exception(failure_reason.listed(error))
+
                     def download_worker(index, args):
                         if _download_cancelled:
                             return (index, None, Exception("Download cancelled"))
@@ -12271,7 +12282,7 @@ def patch_download_file_for_cancellation():
                                 track_info_failed = True
                                 track_info_error = e
                             if track_info_failed:
-                                progress_queue.put((index, track_name, track_info_error))
+                                progress_queue.put((index, track_name, shown_error(track_info_error)))
                                 return (index, None, track_info_error)
                             if _download_cancelled:
                                 return (index, None, Exception("Download cancelled"))
@@ -12316,7 +12327,7 @@ def patch_download_file_for_cancellation():
                                 except Exception:
                                     pass
 
-                            progress_queue.put((index, error_track_name, e))
+                            progress_queue.put((index, error_track_name, shown_error(e)))
                             return (index, None, e)
 
                     results = []
@@ -12445,6 +12456,11 @@ def patch_download_file_for_cancellation():
 
                     def patched_oprint(self, inp: str, drop_level: int = 0):
                         inp_str = str(inp)
+                        # "Could not get track info for ...", "Album download failed: ...": the raw error.
+                        if " download failed: " in inp_str or inp_str.lstrip().startswith(
+                                ("Could not ", "Download failed", "Failed to ", "Track unavailable: ",
+                                 "Tagging failed: ", "Original error: ")):
+                            inp = inp_str = failure_reason.shortened(inp_str)
                         
                         is_summary_message = (
                             ("available! (" in inp_str and "downloaded" in inp_str and "already existed" in inp_str) or
@@ -13184,15 +13200,17 @@ def run_download_in_thread(orpheus, url, output_path, gui_settings, search_resul
                 raise fnf_e
 
     except (DownloadCancelledError, AuthenticationError, DownloadError, NetworkError, OrpheusdlError) as e:
+        from hires.failure_reason import hide_codes
         download_exception_occurred = True
         if isinstance(e, DownloadCancelledError):
              is_cancelled = True; download_exception_occurred = False
              print("|GRAY|Download Cancelled.|RESET|")
-        else: error_type = type(e).__name__; print(f"\nERROR: {error_type}.\nDetails: {e}\n")
+        else: error_type = type(e).__name__; print(f"\nERROR: {error_type}.\nDetails: {hide_codes(e)}\n")
     except Exception as e:
+        from hires.failure_reason import hide_codes
         download_exception_occurred = True
-        error_type = type(e).__name__; error_repr = repr(e)
-        tb_str_generic = traceback.format_exc()
+        error_type = type(e).__name__; error_repr = hide_codes(repr(e))
+        tb_str_generic = hide_codes(traceback.format_exc())
         tb_str_generic_lower = tb_str_generic.lower()
 
         is_soundcloud_hls_ffmpeg_issue = False

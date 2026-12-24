@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import real_app
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -259,6 +260,8 @@ class FakeService:
         self.names = names
 
     def get_track_info(self, track_id, _quality, _codecs, **_kwargs):
+        if isinstance(self.names[track_id], Exception):
+            raise self.names[track_id]
         return types.SimpleNamespace(name=self.names[track_id], artists=[])
 
 
@@ -287,6 +290,8 @@ def _fake_core_modules(monkeypatch, outcomes, names):
             self.error_log.append((track_id, reason))
 
         def download_track(self, track_id, verbose=True):
+            if isinstance(outcomes[track_id], Exception):
+                raise outcomes[track_id]
             value, reason, header = outcomes[track_id]
             show = self.print if verbose else (lambda *a, **k: None)
             if header:
@@ -307,7 +312,7 @@ def _fake_core_modules(monkeypatch, outcomes, names):
         printed = []
 
         def oprint(self, message, drop_level=0):
-            self.printed.append(message)
+            type(self).printed.append(message)
 
     models = types.ModuleType("utils.models")
     models.Oprinter = Oprinter
@@ -502,3 +507,160 @@ class TestSingleTrackReason:
         gui.ns["_add_failed_track"]("Concurrent", "its own reason")
         gui.ns["output_queue"].put(fr.TrackFailure("Other", "other reason"))
         assert gui.failed_list() == [("Concurrent", "its own reason")]
+
+
+class TestRawErrorOfTheWorker:
+    """With concurrent downloads the worker asks for the track info itself; its errors reach list and log directly."""
+
+    RAW = "Bad gateway for https://api.example/x?api_token=secret-0815 (try later)"
+
+    @pytest.mark.parametrize("fails_in", ["get_track_info", "download_track"])
+    def test_no_code_in_list_or_log(self, monkeypatch, fails_in):
+        error = RuntimeError(self.RAW)
+        gui = Gui(monkeypatch, {"1": error}, {"1": error if fails_in == "get_track_info" else "Song"})
+        gui.concurrent(["1"])
+        [(name, reason)] = gui.failed_list()
+        assert name == ("Track 1" if fails_in == "get_track_info" else "Song")
+        assert reason == "Bad gateway for https://api.example/x?… (try later)"
+        assert "secret-0815" not in "".join(gui.log)
+
+    def test_a_huge_error_text_becomes_one_short_line(self, monkeypatch):
+        """Review PR #24: 320 KB in one line stopped the window for 0.7 seconds."""
+        gui = Gui(monkeypatch, {}, {"1": RuntimeError("{" + "x" * 320_000 + "}")})
+        gui.concurrent(["1"])
+        [(_name, reason)] = gui.failed_list()
+        assert len(reason) == fr.MAX_LISTED and max(map(len, gui.log)) < 2 * fr.MAX_LISTED
+
+    def test_a_hint_how_to_sign_in_stays_readable(self, monkeypatch):
+        """The core's simplify_error_message would make "Authentication error" of it."""
+        hint = "Qobuz credentials are missing.\nSign in under Settings, see https://help.example/?code=secret-0815"
+        gui = Gui(monkeypatch, {}, {"1": RuntimeError(hint)})
+        gui.concurrent(["1"])
+        assert gui.failed_list() == [
+            ("Track 1", "Qobuz credentials are missing. Sign in under Settings, see https://help.example/?…")]
+
+    def test_a_short_outage_does_not_look_like_a_missing_track(self, monkeypatch):
+        """The core's simplify_error_message makes "Not available (404)" of every "unavailable"."""
+        error = "503 Server Error: Service Unavailable for url: https://api.example/x?sig=secret-0815"
+        monkeypatch.setitem(globals(), "simplify", lambda text: "Not available (404)")
+        gui = Gui(monkeypatch, {}, {"1": RuntimeError(error)})
+        gui.concurrent(["1"])
+        assert gui.failed_list() == [("Track 1", "503 Server Error: Service Unavailable for url: https://api.example/x?…")]
+
+    def test_an_error_text_is_never_taken_for_a_status(self, monkeypatch):
+        gui = Gui(monkeypatch, {}, {"1": RuntimeError("SKIPPED")})
+        gui.concurrent(["1"])
+        assert gui.failed_list() == [("Track 1", "SKIPPED")]
+
+
+class TestHideCodes:
+    @pytest.mark.parametrize("text, shown", [
+        ("Max retries exceeded with url: /x?api_token=s3cret&v=1 (Caused by X)", "Max retries exceeded with url: /x?… (Caused by X)"),
+        ("see https://h.example/cb#access_token=s3cret", "see https://h.example/cb?…"),
+        ("https://h.example/a?b?sig=s3cret", "https://h.example/a?b?…"),
+        ('{"message": "see https://h.example/a?sig=s3cret"}', '{"message": "see https://h.example/a?…"}'),
+        ("What now? a = b", "What now? a = b"),
+        ("https://h.example/song/1", "https://h.example/song/1"),
+    ])
+    def test_only_what_follows_the_address_is_hidden(self, text, shown):
+        assert fr.hide_codes(text) == shown
+
+    def test_a_long_text_takes_no_time(self):
+        started = time.perf_counter()
+        fr.hide_codes("?" * 300_000 + "a" * 300_000)
+        assert time.perf_counter() - started < 1
+
+    def test_the_reason_of_download_track_is_cleaned_too(self, core):
+        """The core's simplifier lets some addresses through (review PR #24, V5)."""
+        err = run_like_gui_worker(core, "t1", "foo: https://h.example/f?sig=s3cret")
+        assert str(err) == "foo: https://h.example/f?…"
+        assert core.error_log == [("t1", "foo: https://h.example/f?…")], "error.txt stays in the music folder"
+
+    def test_codes_are_hidden_before_the_core_shortens_the_text(self):
+        """It may keep only what follows the last colon: "30&sig=s3cret", no "?" left to see."""
+        cls = make_core_class()
+        fr.install(cls, simplify=lambda text: text.split(":")[-1].strip())
+        downloader = cls()
+        err = run_like_gui_worker(downloader, "t1", "Bad gateway for https://h.example/f?exp=12:30&sig=s3cret")
+        assert "s3cret" not in str(err) and "s3cret" not in str(downloader.error_log)
+
+    def test_the_simplifier_of_the_core_never_gets_a_huge_text(self):
+        """Its search for JSON is quadratic: 320 KB of brackets would stop the window for some 40 seconds."""
+        seen = []
+        cls = make_core_class()
+        fr.install(cls, simplify=lambda text: seen.append(len(text)) or text)
+        run_like_gui_worker(cls(), "t1", "}" + "{" * 320_000)
+        assert seen and max(seen) <= fr.MAX_TEXT
+
+    @pytest.mark.parametrize("line, hidden", [
+        ("Could not get track info for 5: qobuz --> /x?api_token=s3cret", True),
+        ("Track unavailable: /x?api_token=s3cret", True),
+        ("Download failed with exception: Max retries exceeded with url: /x?api_token=s3cret", True),
+        ("Download failed: Bad gateway for /x?api_token=s3cret", True),
+        ("Album download failed: Bad gateway for /x?api_token=s3cret", True),
+        ("Failed to retrieve label info for ID 5: Bad gateway for /x?api_token=s3cret", True),
+        ("       Original error: /x?api_token=s3cret", True),
+        ("Waiting for browser login... (Link: https://www.qobuz.com/signin/oauth?ext_app_id=1&redirect_url=http://localhost:1)", False),
+    ])
+    def test_the_core_prints_its_own_errors_without_codes(self, monkeypatch, line, hidden):
+        """A login link has to stay whole, the user may have to copy it."""
+        gui = Gui(monkeypatch, {}, {})
+        gui.downloader.oprinter.oprint(line)
+        printed = gui.downloader.oprinter.printed[-1]
+        assert printed == (line.replace("?api_token=s3cret", "?…") if hidden else line)
+
+    def test_a_huge_error_line_of_the_core_is_cut(self, monkeypatch):
+        gui = Gui(monkeypatch, {}, {})
+        gui.downloader.oprinter.oprint("Download failed with exception: " + "x" * 320_000)
+        assert len(gui.downloader.oprinter.printed[-1]) == fr.MAX_TEXT
+
+    def test_the_core_shortens_its_own_errors_without_codes(self, monkeypatch):
+        """Before "Download failed: ..." it keeps only what follows the last colon, the "?" is gone by then."""
+        seen = []
+        monkeypatch.setitem(globals(), "simplify", lambda text: seen.append(len(text)) or text.split(":")[-1].strip())
+        gui = Gui(monkeypatch, {}, {})
+        core = sys.modules["orpheus.music_downloader"]
+        assert "s3cret" not in core.simplify_error_message("Bad gateway for https://h.example/f?exp=12:30&sig=s3cret")
+        core.simplify_error_message("}" + "{" * 320_000)
+        assert max(seen) <= fr.MAX_TEXT
+        wrapped = core.simplify_error_message
+        gui.ns["patch_download_file_for_cancellation"]()
+        assert core.simplify_error_message is wrapped, "a second start of the app must not wrap it again"
+
+    def test_errors_that_end_a_download_are_printed_without_codes(self):
+        source = GUI_PY.read_text(encoding="utf-8")
+        assert "Details: {hide_codes(e)}" in source and "Details: {e}" not in source
+        assert "error_repr = hide_codes(repr(e))\n        tb_str_generic = hide_codes(traceback.format_exc())" in source
+
+
+# --- Every line the real core prints with the text of an exception ---
+
+#: What the core calls an exception, or its raw text, where it prints one.
+RAW_ERRORS = {"e", "download_e", "error_msg"}
+
+
+def _lines_with_a_raw_error(source):
+    """The core's messages with a raw error, an address with a code in its place."""
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.JoinedStr)):
+            continue
+        if getattr(node.func, "attr", getattr(node.func, "id", "")) not in ("print", "d_print", "_metadata_print"):
+            continue
+        if getattr(node.func, "id", "") == "print":
+            continue  # Python's own print does not pass the patched printer
+        parts = node.args[0].values
+        if any(getattr(getattr(part, "value", None), "id", "") in RAW_ERRORS for part in parts):
+            yield "".join(part.value if isinstance(part, ast.Constant)
+                          else "url: /f?sig=s3cret" if getattr(part.value, "id", "") in RAW_ERRORS else "1"
+                          for part in parts)
+
+
+@pytest.mark.parametrize("commit", [real_app.CORE_COMMIT, real_app.RELEASED_CORE_COMMIT])
+def test_no_error_line_of_the_real_core_shows_a_code(monkeypatch, tmp_path, commit):
+    source = (real_app.fetch_core(tmp_path / "core", commit) / "orpheus" / "music_downloader.py").read_text(encoding="utf-8")
+    lines = list(_lines_with_a_raw_error(source))
+    assert any(line.startswith("Download failed with exception: ") for line in lines) and len(lines) >= 8
+    gui = Gui(monkeypatch, {}, {})
+    for line in lines:
+        gui.downloader.oprinter.oprint(line)
+    assert [line for line in gui.downloader.oprinter.printed if "s3cret" in line] == []
