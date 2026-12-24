@@ -12117,6 +12117,12 @@ def patch_download_file_for_cancellation():
                 raise
             return file_location
         utils_module.download_file = cancellable_download_file
+        # The core binds download_file once at import (`from utils.utils import *`). If it was
+        # imported before this patch, replace its own name too, or it keeps the unchecked original.
+        import sys as _patch_sys
+        _loaded_core = _patch_sys.modules.get('orpheus.music_downloader')
+        if _loaded_core is not None and hasattr(_loaded_core, 'download_file'):
+            _loaded_core.download_file = cancellable_download_file
         print("[Patch] Applied cancellable download_file patch.")
         try:
             from orpheus import music_downloader as _core_downloader
