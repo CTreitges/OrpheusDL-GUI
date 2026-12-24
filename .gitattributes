@@ -1,2 +1,4 @@
 # Windows batch files need CRLF line endings
 *.cmd text eol=crlf
+# Patches keep LF: with CRLF they do not apply to a core with LF files
+*.patch -text
