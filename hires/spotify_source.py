@@ -332,6 +332,33 @@ _CALLBACK_PAGE = (
 )
 
 
+#: The only addresses the sign-in may listen on. Any other host (0.0.0.0, a LAN
+#: address) would open the callback port to the network; the listener speaks
+#: plain HTTP, so https could never be answered.
+_LOCAL_REDIRECT = re.compile(
+    r"http://(?:127\.0\.0\.1|\[::1\]|localhost)(?::(?P<port>[0-9]{1,5}))?(?:[/?#][!-\[\]-~]*)?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def is_local_redirect_uri(redirect_uri: str) -> bool:
+    """True if ``redirect_uri`` is a plain http address on this computer."""
+    match = _LOCAL_REDIRECT.fullmatch(redirect_uri)
+    return bool(match) and 1 <= int(match["port"] or 80) <= 65535
+
+
+def checked_redirect_uri(redirect_uri: str) -> Tuple[str, str]:
+    """``(address to use, note for the user)``; the note is empty if all is well."""
+    configured = _text(redirect_uri)
+    if not configured or is_local_redirect_uri(configured):
+        return configured or DEFAULT_REDIRECT_URI, ""
+    return DEFAULT_REDIRECT_URI, (
+        f"The Spotify redirect address in your settings is not used: {configured}. "
+        "It must be on this computer, like http://127.0.0.1:5555/callback. "
+        f"Using {DEFAULT_REDIRECT_URI} instead; your Spotify app must list it."
+    )
+
+
 def make_callback_server(address: Any, handler: Any) -> Any:
     """Default server factory for :func:`wait_for_authorization_code`.
 
@@ -341,10 +368,13 @@ def make_callback_server(address: Any, handler: Any) -> Any:
     arrives before the socket is serving and sign-in fails. We serve exactly one
     local request, so the FQDN is worthless to us; skip it.
     """
+    import socket
     import socketserver
     from http.server import HTTPServer
 
     class _FastBindHTTPServer(HTTPServer):
+        address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+
         def server_bind(self):
             socketserver.TCPServer.server_bind(self)
             bound_host, bound_port = self.server_address[:2]
@@ -371,13 +401,20 @@ def wait_for_authorization_code(
     mismatch is rejected -- without that check any page the user happens to
     visit could feed us a code.
 
-    Raises :class:`AuthRequiredError` on denial, state mismatch or timeout.
+    Raises :class:`AuthRequiredError` on denial, state mismatch or timeout, and
+    for an address that is not on this computer, before anything listens.
     """
     from http.server import BaseHTTPRequestHandler
     from urllib.parse import parse_qs, urlparse
 
-    parsed = urlparse(redirect_uri or DEFAULT_REDIRECT_URI)
-    host = parsed.hostname or "127.0.0.1"
+    redirect_uri, refused = checked_redirect_uri(redirect_uri)
+    if refused:
+        # The backend already replaced such an address; listening elsewhere than
+        # Spotify was told to redirect to could never work.
+        raise AuthRequiredError(refused)
+    parsed = urlparse(redirect_uri)
+    # Not by name: what "localhost" resolves to is up to the hosts file.
+    host = "::1" if parsed.hostname == "::1" else "127.0.0.1"
     port = parsed.port or 80
     outcome: Dict[str, Any] = {}
 
@@ -450,7 +487,7 @@ def wait_for_authorization_code(
     # reporting a bare timeout the user cannot act on.
     raise AuthRequiredError(
         "Spotify never redirected back. Open your app on developer.spotify.com "
-        f"and make sure its Redirect URIs contain exactly:  {redirect_uri or DEFAULT_REDIRECT_URI}"
+        f"and make sure its Redirect URIs contain exactly:  {redirect_uri}"
     )
 
 
@@ -608,7 +645,7 @@ class WebApiBackend:
     ) -> None:
         self.client_id = _text(client_id)
         self.client_secret = _text(client_secret)
-        self.redirect_uri = _text(redirect_uri) or DEFAULT_REDIRECT_URI
+        self.redirect_uri, self.redirect_note = checked_redirect_uri(redirect_uri)
         self.token_path = str(token_path) if token_path else None
         self.scopes = tuple(scopes or DEFAULT_SCOPES)
         self._http = http
