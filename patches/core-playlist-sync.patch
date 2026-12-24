@@ -1,0 +1,885 @@
+diff --git a/orpheus/music_downloader.py b/orpheus/music_downloader.py
+index 8d7ffac14d212763c0ca6bd130b973e738dd176f..dba53d638c7e2dfd3f8f5e561efe054c3092c6d4 100644
+--- a/orpheus/music_downloader.py
++++ b/orpheus/music_downloader.py
+@@ -27,6 +27,7 @@ def _ensure_ffmpeg_imported():
+         Error = _ffmpeg.Error
+ 
+ from orpheus.tagging import tag_file
++from orpheus.playlist_sync import PlaylistSync, SyncPlan, clean_track_id
+ from utils.models import *
+ from utils.utils import *
+ from utils.exceptions import *
+@@ -400,6 +401,7 @@ class Downloader:
+         self._download_error_count = 0
+         self._discography_album_path_registry = {}
+         self._discography_album_info_cache = {}
++        self._playlist_sync = None  # set while a playlist is synced
+ 
+     def _skip_existing_files_enabled(self) -> bool:
+         """When True, skip tracks whose target file already exists."""
+@@ -1770,6 +1772,8 @@ class Downloader:
+                         args.get('track_index', 0),
+                         args.get('number_of_tracks', 0),
+                     )
++                    if self._playlist_sync:  # also if the download fails, the file belongs to this track
++                        self._create_track_location(args.get('album_location', ''), track_info, extra_kwargs=args.get('extra_kwargs', {}))
+ 
+                     # PR #4: M3U-only mode - record track in playlist file without downloading audio
+                     m3u_only = self.global_settings['playlist'].get('m3u_only', False)
+@@ -2095,6 +2099,45 @@ class Downloader:
+             # add an extra new line to the extended format
+             f.write('\n') if self.global_settings['playlist']['extended_m3u'] else None
+ 
++    def _clean_up_synced_playlist(self, sync: PlaylistSync, plan: SyncPlan) -> set:
++        """Reports tracks that left the playlist, deletes their files if that is safe and switched on.
++
++        Returns the ids whose files stay under the control of the sync.
++        """
++        if not plan.gone:
++            return set()
++        remove = self.global_settings['playlist'].get('sync_remove_orphaned', False)
++        print()
++        if plan.incomplete_reason:
++            self.print(f'{len(plan.gone)} track(s) are missing from the playlist, but it looks incomplete: '
++                       f'{plan.incomplete_reason}.', drop_level=1)
++            if remove:
++                self.print('  No file was deleted. If you removed the tracks yourself, delete their files by hand.',
++                           drop_level=1)
++            return set(plan.gone)
++
++        keep = set()
++        self.print(f'{len(plan.gone)} track(s) no longer in playlist:', drop_level=1)
++        for track_id, rel_path in plan.gone.items():
++            if not rel_path:
++                self.print(f'  Track {track_id} removed (path unknown)', drop_level=1)
++            elif not remove:
++                status = '(on disk)' if sync.exists(rel_path) else '(not found on disk)'
++                self.print(f'  {rel_path} {status}', drop_level=1)
++            elif not sync.exists(rel_path):
++                self.print(f'  Already gone: {rel_path}', drop_level=1)
++            elif track_id in plan.delete:
++                try:
++                    os.remove(os.path.join(sync.folder, rel_path))
++                    self.print(f'  Deleted: {rel_path}', drop_level=1)
++                except OSError as e:  # e.g. open in a player; try again at the next sync
++                    keep.add(track_id)
++                    self.print(f'  Could not delete {rel_path}: {e}', drop_level=1)
++            else:
++                keep.add(track_id)
++                self.print(f'  {rel_path} (will be deleted if it is still missing at the next sync)', drop_level=1)
++        return keep
++
+     def download_playlist(self, playlist_id, custom_module=None, extra_kwargs=None):
+         import time
+         playlist_start_time = time.time()  # Track total playlist download time
+@@ -2179,44 +2222,16 @@ class Downloader:
+         # PR #4: playlist sync - skip existing tracks and detect tracks removed from
+         # the playlist since the previous sync (optionally deleting orphaned files).
+         sync_mode = self.global_settings['playlist'].get('sync', False)
+-        sync_remove_orphaned = self.global_settings['playlist'].get('sync_remove_orphaned', False)
+-        sync_manifest_path = os.path.join(playlist_path, '.orpheus_sync.json')
+         old_manifest = {}
+-        if sync_mode and os.path.isfile(sync_manifest_path):
+-            try:
+-                with open(sync_manifest_path, 'r', encoding='utf-8') as _f:
+-                    old_manifest = json.load(_f).get('tracks', {})
+-            except Exception:
+-                old_manifest = {}
+-
+-        def _get_clean_track_id(track_id_or_info):
+-            if isinstance(track_id_or_info, dict):
+-                return str(track_id_or_info.get('id', ''))
+-            if hasattr(track_id_or_info, 'id'):
+-                return str(track_id_or_info.id)
+-            return str(track_id_or_info)
+-
++        self._playlist_sync = None
+         if sync_mode:
+-            current_id_set = {_get_clean_track_id(t) for t in playlist_info.tracks}
+-            removed_ids = set(old_manifest.keys()) - current_id_set
+-            if removed_ids:
+-                print()
+-                self.print(f'{len(removed_ids)} track(s) no longer in playlist:', drop_level=1)
+-                for rid in removed_ids:
+-                    rel_path = old_manifest.get(rid)
+-                    if rel_path:
+-                        full_path = os.path.join(playlist_path, rel_path)
+-                        if sync_remove_orphaned:
+-                            if os.path.isfile(full_path):
+-                                os.remove(full_path)
+-                                self.print(f'  Deleted: {rel_path}', drop_level=1)
+-                            else:
+-                                self.print(f'  Already gone: {rel_path}', drop_level=1)
+-                        else:
+-                            status = '(on disk)' if os.path.isfile(full_path) else '(not found on disk)'
+-                            self.print(f'  {rel_path} {status}', drop_level=1)
+-                    else:
+-                        self.print(f'  Track {rid} removed (path unknown)', drop_level=1)
++            self._playlist_sync = PlaylistSync(
++                playlist_path, playlist_info.tracks, getattr(playlist_info, 'excluded_tracks', None),
++                playlist_info.num_tracks_from_api or playlist_info.num_tracks,
++                counted_by_service=bool(playlist_info.num_tracks_from_api),
++            )
++            old_manifest = self._playlist_sync.old
++
+         sync_new_entries = {}  # track_id -> relative_path, populated during download loop
+ 
+         self._init_download_error_log(playlist_path, 'playlist', playlist_info.name, playlist_id)
+@@ -2284,17 +2299,46 @@ class Downloader:
+                     spatial_codecs = self.global_settings['codecs']['spatial_codecs'],
+                     proprietary_codecs = self.global_settings['codecs']['proprietary_codecs'],
+                 )
+-                track_info: TrackInfo = self.loaded_modules[original_service].get_track_info(track_id, quality_tier, codec_options, **playlist_info.track_extra_kwargs)
+-                
++                track_info: TrackInfo = None
++                info_error = None
++                try:
++                    track_info = self.loaded_modules[original_service].get_track_info(track_id, quality_tier, codec_options, **playlist_info.track_extra_kwargs)
++                except (SpotifyConfigError, SpotifyRateLimitDetectedError):
++                    raise
++                except Exception as e:
++                    info_error = e
++                if not track_info:
++                    # Skip this track only; an error here would end the whole download queue.
++                    self.service = self.loaded_modules[original_service]
++                    self.service_name = original_service
++                    reason = str(info_error or 'Track info unavailable')
++                    self._print_info_error_and_fail('track', clean_track_id(track_id), reason, 'Track')
++                    tracks_errored.add(clean_track_id(track_id))
++                    self._log_track_download_error(
++                        reason=reason,
++                        track_id=clean_track_id(track_id),
++                        track_index=index,
++                        number_of_tracks=number_of_tracks,
++                        album_location=playlist_path,
++                    )
++                    self._maybe_batch_throttle_after_track(index, number_of_tracks, drop_level=1)
++                    continue
++
+                 self.service = self.loaded_modules[custom_module]
+                 self.service_name = custom_module
+-                results = self.search_by_tags(custom_module, track_info)
+-                track_id_new = results[0].result_id if len(results) else None
++                try:
++                    results = self.search_by_tags(custom_module, track_info)
++                except (SpotifyConfigError, SpotifyRateLimitDetectedError):
++                    raise
++                except Exception as e:
++                    self.print(f'Search on {self.module_settings[custom_module].service_name} failed: {e}', drop_level=1)
++                    results = []
++                track_id_new = results[0].result_id if results else None
+                 
+                 if track_id_new:
+                     self.download_track(track_id_new, album_location=playlist_path, track_index=index, number_of_tracks=number_of_tracks, indent_level=2, m3u_playlist=m3u_playlist_path, extra_kwargs=results[0].extra_kwargs)
+                 else:
+-                    tracks_errored.add(f'{track_info.name} - {track_info.artists[0]}')
++                    tracks_errored.add(f"{track_info.name} - {', '.join(str(a) for a in track_info.artists or [])}")
+                     self._log_track_download_error(
+                         reason='Track not found on alternate download service',
+                         track_id=track_id,
+@@ -2382,7 +2426,7 @@ class Downloader:
+ 
+                     # PR #4: record the track's on-disk location in the sync manifest
+                     if sync_mode and original_index < len(playlist_info.tracks):
+-                        clean_id = _get_clean_track_id(playlist_info.tracks[original_index])
++                        clean_id = clean_track_id(playlist_info.tracks[original_index])
+                         is_skipped = (result is None and error is None)
+                         if isinstance(result, str) and os.path.isfile(result):
+                             sync_new_entries[clean_id] = os.path.relpath(result, playlist_path)
+@@ -2414,7 +2458,7 @@ class Downloader:
+ 
+                     # PR #4: record the track's on-disk location in the sync manifest
+                     if sync_mode:
+-                        clean_id = _get_clean_track_id(track_id_or_info)
++                        clean_id = clean_track_id(track_id_or_info)
+                         if isinstance(download_result, str) and download_result not in ("SKIPPED", "RATE_LIMITED") and os.path.isfile(download_result):
+                             sync_new_entries[clean_id] = os.path.relpath(download_result, playlist_path)
+                         elif download_result == "SKIPPED" and clean_id in old_manifest:
+@@ -2482,11 +2526,13 @@ class Downloader:
+                 self.print("No tracks were deferred due to rate limiting.")
+                 print()  # Add blank line after message
+ 
+-        # PR #4: persist the sync manifest (track_id -> relative path)
++        # PR #4: remove files of tracks that left the playlist, persist the sync manifest (track_id -> relative path)
+         if sync_mode:
++            sync, self._playlist_sync = self._playlist_sync, None
++            sync_plan = sync.plan(sync_new_entries)
++            sync_keep = self._clean_up_synced_playlist(sync, sync_plan)
+             try:
+-                with open(sync_manifest_path, 'w', encoding='utf-8') as _f:
+-                    json.dump({'tracks': sync_new_entries}, _f, indent=2, ensure_ascii=False)
++                sync.save(sync_new_entries, sync_keep, sync_plan)
+             except Exception as _e:
+                 logging.warning(f'Could not save sync manifest: {_e}')
+ 
+@@ -3505,6 +3551,8 @@ class Downloader:
+         ):
+             self.print('⚠ Path too long, track filename was truncated for filesystem safety.')
+         
++        if self._playlist_sync:
++            self._playlist_sync.mark_used(track_location)
+         return track_location
+ 
+     def _download_album_files(self, album_path: str, album_info: AlbumInfo):
+@@ -4882,6 +4930,12 @@ class Downloader:
+                     self.print(f'Could not get track info for {display_track_id}: {service_key} --> {msg}')
+             else:
+                 self.print(f'Track unavailable: {track_error}')
++            if self._playlist_sync and album_location:
++                try:  # the sync must not delete the file this track already has
++                    self._apply_track_index_to_tags(track_info, track_index, number_of_tracks)
++                    self._create_track_location(album_location, track_info, extra_kwargs=extra_kwargs)
++                except Exception as e:
++                    logging.debug(f'No file name for unavailable track {display_track_id}: {e}')
+             symbols = self._get_status_symbols()
+             d_print(f'=== {symbols["error"]} Track failed ===', drop_level=header_drop_level)
+             return return_with_blank_line(None, failure_reason=track_error)
+diff --git a/orpheus/playlist_sync.py b/orpheus/playlist_sync.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..26570ac4848c4e7d5693cf2e6826fa4c9e4fa44e
+--- /dev/null
++++ b/orpheus/playlist_sync.py
+@@ -0,0 +1,125 @@
++"""Decides which files of a synced playlist may be deleted.
++
++A service that cuts its answer short must never cost music. So nothing is deleted while the
++playlist looks incomplete, and otherwise only when a track is missing in two syncs in a row.
++The clean-up runs after the downloads, when it is known which files belong to the current tracks.
++
++Sync file (.orpheus_sync.json): `tracks` maps track id to file (None: path unknown), `missing`
++lists the ids that were gone at the last sync, `size` is the length of the last complete playlist.
++"""
++
++import json
++import os
++from dataclasses import dataclass, field
++from typing import Dict, Iterable, List, Optional, Set
++
++# Services deliver long lists in pages of 50, 100, 200 or 500 tracks.
++PAGE_SIZE = 50
++
++
++@dataclass
++class SyncPlan:
++    gone: Dict[str, Optional[str]] = field(default_factory=dict)  # recorded, but not in the playlist any more
++    delete: Set[str] = field(default_factory=set)  # those of `gone` whose file may be deleted now
++    incomplete_reason: Optional[str] = None
++
++
++class PlaylistSync:
++    def __init__(self, folder: str, tracks: Iterable, excluded: Iterable, reported: Optional[int],
++                 counted_by_service: bool = False):
++        """`tracks`: ids as delivered, `excluded`: entries the module left out itself (e.g. region-locked),
++        `reported`: length of the playlist, `counted_by_service`: the service itself states it."""
++        self.folder = folder
++        self.path = os.path.join(folder, '.orpheus_sync.json')
++        tracks = [clean_track_id(track_id) for track_id in tracks]
++        excluded = [clean_track_id(item) if isinstance(item, dict) else '' for item in excluded or []]
++        delivered = tracks + [track_id for track_id in excluded if not track_id or track_id not in tracks]
++        self.current = {track_id for track_id in delivered if track_id}  # excluded tracks are still in the playlist
++        self._delivered = len(delivered) if tracks else 0
++        self._without_id = delivered.count('')
++        self._reported = reported or 0
++        self._counted_by_service = counted_by_service
++        self._used_files = set()
++        self.old, self._missing_before, self._old_size = self._load()
++
++    def _load(self):
++        try:
++            with open(self.path, 'r', encoding='utf-8') as f:
++                data = json.load(f)
++            tracks = {str(track_id): file if isinstance(file, str) else None
++                      for track_id, file in dict(data.get('tracks') or {}).items()}
++            missing = set(data.get('missing') or []) & set(tracks)
++            size = int(data.get('size') or 0) or len(tracks) - len(missing)
++            return tracks, missing, size
++        except Exception:  # no sync yet, or a damaged file
++            return {}, set(), 0
++
++    def mark_used(self, path: str) -> None:
++        """A track of this run has or gets this file, under whatever id it was recorded before."""
++        self._used_files.add(self._name(path))
++
++    def plan(self, new_entries: Dict[str, Optional[str]]) -> SyncPlan:
++        """Call it after the downloads. `new_entries`: files of this run by track id."""
++        current_files = [file for track_id, file in self.old.items() if track_id in self.current]
++        in_use = self._used_files | {self._name(file) for file in [*current_files, *new_entries.values()] if file}
++        gone = {track_id: file for track_id, file in self.old.items()
++                if track_id not in self.current and not (file and self._name(file) in in_use)}
++        reason = self._incomplete_reason(len(gone), len(set(gone) - self._missing_before)) if gone else None
++        delete = set() if reason else {track_id for track_id in gone if track_id in self._missing_before}
++        return SyncPlan(gone, delete, reason)
++
++    def _incomplete_reason(self, gone: int, newly_gone: int) -> Optional[str]:
++        count, last = len(self.current), self._old_size
++        many = max(5, last // 10)
++        if not self._delivered:
++            return 'the service returned an empty playlist'
++        if self._without_id:
++            return f'{self._without_id} tracks came without an ID'
++        if self._reported > self._delivered:
++            return f'the service reports {self._reported} tracks but returned only {self._delivered}'
++        # Removing a few tracks is normal, losing many at once is typical for a cut-off answer.
++        if count * 2 < last or last - count > many:
++            return f'it has only {count} tracks now, {last} at the last complete sync'
++        # New tracks can hide a cut. Only a list that swaps its tracks (charts) keeps its length.
++        if count != last and not self._counted_by_service:
++            # A few at every sync are normal and add up while they wait, many at once are not.
++            if gone > many and (newly_gone > 5 or gone - newly_gone > many):
++                return f'{gone} tracks are missing and its length changed from {last} to {count}'
++            if self._delivered % PAGE_SIZE == 0:
++                return f'it ends after exactly {self._delivered} tracks, {last} at the last complete sync'
++        return None
++
++    def _file(self, relative: str) -> str:
++        return os.path.normcase(os.path.abspath(os.path.join(self.folder, relative)))
++
++    def _name(self, path: str) -> str:
++        """Without the extension: the file can have been converted after the download."""
++        return os.path.splitext(self._file(path))[0]
++
++    def exists(self, relative: Optional[str]) -> bool:
++        return bool(relative) and os.path.isfile(self._file(relative))
++
++    def save(self, new_entries: Dict[str, Optional[str]], keep: Iterable[str], plan: SyncPlan) -> None:
++        """`new_entries`: files of this run, `keep`: ids of `plan.gone` whose files stay under control."""
++        tracks = {track_id: file for track_id, file in self.old.items()
++                  if track_id in self.current and (file is None or self.exists(file))}
++        for track_id, file in new_entries.items():
++            if track_id and (file or track_id not in tracks):
++                tracks[track_id] = file
++        kept = {track_id: plan.gone[track_id] for track_id in keep if plan.gone[track_id] is None
++                or self.exists(plan.gone[track_id])}
++        # An incomplete answer says nothing about the tracks it lacks.
++        missing: List[str] = sorted(self._missing_before & set(kept) if plan.incomplete_reason else kept)
++        size = self._old_size if kept and plan.incomplete_reason else len(self.current)
++        with open(self.path, 'w', encoding='utf-8') as f:
++            json.dump({'tracks': {**kept, **tracks}, 'missing': missing, 'size': size}, f,
++                      indent=2, ensure_ascii=False)
++
++
++def clean_track_id(track_id) -> str:
++    """Track id from an id, a dict or a TrackInfo; '' if there is none."""
++    if isinstance(track_id, dict):
++        track_id = track_id.get('id')
++    elif hasattr(track_id, 'id'):
++        track_id = track_id.id
++    return '' if track_id is None else str(track_id)
+diff --git a/tests/test_playlist_sync.py b/tests/test_playlist_sync.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..59f10ef0231581376336e16bd0fa9f2b809bc2b4
+--- /dev/null
++++ b/tests/test_playlist_sync.py
+@@ -0,0 +1,511 @@
++"""Playlist sync must not delete music because a service cut its answer short,
++and one missing track must not end the queue when another module downloads the playlist.
++
++Runs the real ``Downloader.download_playlist``; only the services and the download of a
++single track are replaced. No network.
++"""
++
++import json
++import os
++import sys
++import types
++
++import pytest
++
++project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
++if project_root not in sys.path:
++    sys.path.insert(0, project_root)
++
++from orpheus import music_downloader  # noqa: E402
++from orpheus.music_downloader import Downloader  # noqa: E402
++from utils.models import (  # noqa: E402
++    CodecEnum, DownloadTypeEnum, ModuleModes, Oprinter, PlaylistInfo, SearchResult, Tags, TrackInfo,
++)
++
++
++def track_info(name):
++    return TrackInfo(name=name, album="Album", album_id="1", artists=["Artist"], tags=Tags(),
++                     codec=CodecEnum.MP3, cover_url="", release_year=2020)
++
++
++class Service:
++    """The playlist's own service; `missing` tracks raise like a real module does."""
++
++    def __init__(self, playlist=None, missing=()):
++        self.playlist = playlist
++        self.missing = missing
++
++    def get_playlist_info(self, playlist_id):
++        return self.playlist
++
++    def get_track_info(self, track_id, quality_tier, codec_options):
++        if track_id in self.missing:
++            raise self.missing[track_id]
++        return track_info(f"Song {track_id}")
++
++
++class OtherService:
++    """The service that downloads instead."""
++
++    def __init__(self, broken_searches=()):
++        self.broken_searches = broken_searches
++
++    def search(self, query_type, query, track_info=None):
++        if track_info.name in self.broken_searches:
++            raise RuntimeError("HTTP 500")
++        return [SearchResult(result_id="other:" + track_info.name)]
++
++
++class Run:
++    def __init__(self, folder, remove=True, parallel=False):
++        self.folder = folder
++        self.modules = {}
++        module_settings = {name: types.SimpleNamespace(service_name=name, module_supported_modes=ModuleModes.download)
++                           for name in ("main", "other")}
++        settings = {
++            "general": {"concurrent_downloads": 3 if parallel else 1, "download_quality": "hifi"},
++            "formatting": {"playlist_format": "{name}"},
++            "codecs": {"spatial_codecs": True, "proprietary_codecs": False},
++            "covers": {"save_animated_cover": False},
++            "playlist": {"save_m3u": False, "paths_m3u": "absolute", "extended_m3u": False,
++                         "sync": True, "sync_remove_orphaned": remove},
++            "advanced": {},
++        }
++        self.downloader = Downloader(settings, {
++            "module_list": set(module_settings), "module_settings": module_settings,
++            "loaded_modules": self.modules, "module_loader": lambda name: self.modules[name],
++        }, Oprinter(), str(folder))
++        self.downloader.download_track = self.download_track
++        if parallel:
++            self.downloader._download_tracks_possibly_throttled = self.download_parallel
++        self.downloaded = []
++        self.failing = ()
++        self.names = {}
++
++    def download_track(self, track_id, album_location="", **kwargs):
++        if track_id in self.failing:
++            return None
++        self.downloaded.append(track_id)
++        path = os.path.join(album_location, self.names.get(track_id, str(track_id).replace(":", "_")) + ".mp3")
++        if os.path.exists(path):
++            return "SKIPPED"
++        with open(path, "w") as fh:
++            fh.write("music")
++        return path
++
++    def download_parallel(self, tracks, args_list, workers, **kwargs):
++        """OrpheusDL-GUI replaces the parallel download; existing files come back as "SKIPPED", not None."""
++        return [(i, self.download_track(**args), None) for i, args in enumerate(args_list)]
++
++    def play(self, tracks, custom_module=None, missing=None, other=None, failing=(), **info):
++        tracks = [t if t is None or isinstance(t, dict) else str(t) for t in tracks]
++        playlist = PlaylistInfo(name="Mix", creator="Me", tracks=tracks, release_year=0, **info)
++        self.modules.update(main=Service(playlist, missing or {}), other=other or OtherService())
++        self.downloader.service, self.downloader.service_name = self.modules["main"], "main"
++        self.failing = {str(t) for t in failing}
++        self.downloaded.clear()
++        self.downloader.download_playlist("p1", custom_module=custom_module)
++
++    def files(self):
++        return sorted(int(p.stem) for p in (self.folder / "Mix").glob("*.mp3") if p.stem.isdigit())
++
++    def sync_file(self):
++        return json.loads((self.folder / "Mix" / ".orpheus_sync.json").read_text(encoding="utf-8"))
++
++    def manifest(self):
++        return self.sync_file()["tracks"]
++
++
++@pytest.fixture
++def run(tmp_path):
++    return Run(tmp_path)
++
++
++def ids(numbers):
++    return {str(n) for n in numbers}
++
++
++# --- lists that were cut short ------------------------------------------------------------------
++
++@pytest.mark.parametrize("synced, returned, info", [
++    (3, 0, {}),                               # empty
++    (3, 0, {"num_tracks": 0}),                # empty, and the module counts what it got
++    (3, 2, {"num_tracks": 3}),                # the service itself says there are more
++    (3, 2, {"num_tracks_from_api": 3, "num_tracks": 2}),
++    (3, 1, {}),                               # fewer than half
++    (20, 14, {}),                             # many at once
++    (150, 100, {"num_tracks": 100}),          # stopped at the end of a page ...
++    (55, 50, {}),                             # ... even if only a few are missing
++    (111, 100, {}),
++    (1000, 900, {}),
++    (99, 91, {"num_tracks": 99, "excluded_tracks": [{"id": n} for n in range(8)]}),  # left out, but also in the list
++    (20, 0, {"excluded_tracks": [{"id": 900 + n} for n in range(20)]}),  # only tracks the module left out
++])
++def test_cut_off_list_never_deletes(run, capsys, synced, returned, info):
++    run.play(range(synced))
++    before = run.manifest()
++    for _ in range(3):  # however often the service answers like that
++        run.play(range(returned), **info)
++        assert run.files() == list(range(synced))
++        assert run.manifest() == before
++    assert "No file was deleted" in capsys.readouterr().out
++
++
++@pytest.mark.parametrize("parallel, custom_module, failing", [
++    (True, None, ()),           # the GUI's parallel download reports nothing usable for existing files
++    (False, "other", ()),       # another module downloads: nothing is recorded in that run
++    (False, None, range(100)),  # every download fails
++    (False, None, [3]),
++])
++def test_repeated_cut_off_list_is_recognised_whatever_the_run_recorded(tmp_path, parallel, custom_module, failing):
++    """Regression (review): records of delivered tracks were lost, so the next short list looked complete."""
++    run = Run(tmp_path, parallel=parallel)
++    run.play(range(150))
++    for _ in range(3):
++        run.play(range(100), custom_module=custom_module, failing=failing)
++    assert len(set(run.files()) & set(range(150))) == 150
++    assert ids(range(150)) <= set(run.manifest())
++
++
++def test_list_that_shrinks_step_by_step_is_compared_with_the_last_complete_one(run):
++    run.play(range(100))
++    for returned in (91, 82, 74, 67):
++        run.play(range(returned))
++    assert run.files() == list(range(100))
++
++
++def test_tracks_that_never_downloaded_count_for_the_length(run):
++    run.play(range(100), failing=range(60, 100))
++    for _ in range(3):
++        run.play(range(56), failing=range(60, 100))  # only 4 files are missing, but 44 tracks
++    run.play(range(40), failing=range(60, 100))
++    assert run.files() == list(range(60))
++
++
++def test_weekly_playlist_is_cleaned_up_again_after_a_short_week(run):
++    for week, length in enumerate([30, 10, 30, 30, 30]):
++        run.play(range(week * 100, week * 100 + length), num_tracks=length)
++    assert run.files() == [*range(300, 330), *range(400, 430)]
++
++
++@pytest.mark.parametrize("before, new, limit", [
++    (90, 30, 100), (60, 100, 100), (96, 10, 100),
++    (90, 30, 99), (100, 50, 97), (200, 400, 497),  # the module dropped a few tracks of the page
++])
++def test_new_tracks_do_not_hide_a_cut_off_list(run, before, new, limit):
++    """Newest first and a limit: the length grows although old tracks are missing."""
++    run.play(range(before))
++    for _ in range(3):
++        run.play([*range(1000, 1000 + new), *range(before)][:limit], num_tracks=limit)
++    assert set(range(before)) <= set(run.files())
++
++
++@pytest.mark.parametrize("before, new", [(100, 50), (200, 150), (30, 25)])
++def test_cut_off_list_that_first_had_the_old_length_is_noticed_afterwards(run, before, new):
++    """Regression (review): many tracks were put on the waiting list at once, the next answer released them."""
++    run.play(range(before))
++    for length in (before, before - 1, before - 1):
++        run.play([*range(1000, 1000 + new), *range(before)][:length], num_tracks=length)
++    assert set(range(before)) <= set(run.files())
++
++
++def test_page_end_is_no_cut_if_the_service_confirms_the_length(run):
++    run.play(range(51))
++    for _ in range(2):
++        run.play(range(50), num_tracks_from_api=50)
++    assert run.files() == list(range(50))
++
++
++@pytest.mark.parametrize("length, removed, added", [(48, 1, 0), (40, 3, 0), (100, 5, 0), (100, 5, 3), (30, 3, 1)])
++def test_a_few_changes_at_every_sync_are_still_cleaned_up(run, length, removed, added):
++    """Regression (review): tracks that already wait must not add up to a list that looks cut off."""
++    for sync in range(6):
++        previous, tracks = (tracks if sync else []), range(sync * removed, length + sync * added)
++        run.play(tracks)
++    assert run.files() == sorted({*previous, *tracks})  # the last ones removed are still waiting
++
++
++def test_files_from_before_the_first_sync_count_as_well(run):
++    folder = run.folder / "Mix"
++    folder.mkdir()
++    for number in range(145):
++        (folder / f"{number}.mp3").write_text("old")
++    run.play(range(150))
++    run.play(range(100), num_tracks=100)
++    run.play(range(100), num_tracks=100)
++    assert run.files() == list(range(150))
++
++
++@pytest.mark.parametrize("tracks, info", [
++    ([*range(6), None, None], {"num_tracks": 8}),
++    ([*range(6), {"name": "x"}], {}),
++    (range(7), {"num_tracks": 7, "excluded_tracks": [{"name": "locked"}]}),
++])
++def test_tracks_without_an_id_stop_the_clean_up(run, tracks, info):
++    run.play(range(8))
++    run.play(tracks, **info)
++    run.play(tracks, **info)
++    assert run.files() == list(range(8))
++
++
++def test_repeated_tracks_do_not_hide_a_cut_off_list(run):
++    run.play([*range(100), *range(20)])
++    for _ in range(2):
++        run.play([*range(80), *range(21)])
++    assert run.files() == list(range(100))
++
++
++# --- tracks that really left the playlist -------------------------------------------------------
++
++@pytest.mark.parametrize("synced, returned", [(3, 2), (2, 1), (6, 3), (10, 5), (99, 91)])
++def test_removed_tracks_are_deleted_at_the_second_sync(run, capsys, synced, returned):
++    run.play(range(synced))
++    run.play(range(returned), num_tracks=returned)
++    assert run.files() == list(range(synced))
++    assert "will be deleted if it is still missing at the next sync" in capsys.readouterr().out
++    run.play(range(returned), num_tracks=returned)
++    assert run.files() == list(range(returned))
++    assert run.sync_file() == {"tracks": {str(n): f"{n}.mp3" for n in range(returned)}, "missing": [], "size": returned}
++
++
++def test_track_that_comes_back_starts_over(run):
++    run.play(range(5))
++    run.play(range(4))
++    run.play(range(5))
++    run.play(range(4))
++    assert run.files() == list(range(5))
++
++
++def test_cut_off_answer_between_two_syncs_confirms_nothing(run):
++    run.play(range(20))
++    run.play([])
++    run.play(range(18))
++    assert run.files() == list(range(20))
++    run.play([])
++    run.play(range(18))
++    assert run.files() == list(range(18))
++
++
++def test_playlist_with_all_new_tracks_is_replaced(run):
++    """Weekly playlists swap every track; the length stays, so this is no cut-off list."""
++    run.play(range(30))
++    run.play(range(100, 130), num_tracks=30)
++    run.play(range(200, 230), num_tracks=30)
++    assert run.files() == [*range(100, 130), *range(200, 230)]
++
++
++class RealDownload(Run):
++    """Uses the real download_track; every file exists already, so it only finds and skips them."""
++
++    def __init__(self, folder, **kwargs):
++        super().__init__(folder, **kwargs)
++        from orpheus.core import Orpheus
++        core = Orpheus.__new__(Orpheus)
++        try:
++            core.__init__()
++        except Exception:  # no modules installed; the default settings are there already
++            pass
++        settings = core.default_global_settings
++        for section in ("advanced", "general"):  # moved to "general" in later versions
++            settings[section]["ignore_existing_files"] = True
++        settings["covers"]["save_animated_cover"] = False
++        settings["formatting"]["track_filename_format"] = "{name}"
++        for section, values in self.downloader.global_settings.items():
++            for key, value in values.items():
++                settings[section][key] = value
++        self.downloader.global_settings = settings
++        self.downloader.full_settings = {}
++        del self.downloader.download_track
++
++    def prepare(self, names, recorded):
++        (self.folder / "Mix").mkdir()
++        for name in names:
++            (self.folder / "Mix" / f"{name}.mp3").write_text("music")
++        (self.folder / "Mix" / ".orpheus_sync.json").write_text(json.dumps({"tracks": recorded}))
++
++
++class NoSession:
++    """Network session of the parallel download; no test gets as far as using it."""
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *error):
++        return False
++
++
++@pytest.fixture
++def real_run(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setattr(music_downloader.time, "sleep", lambda seconds: None)  # pauses between retries
++    monkeypatch.setattr(Service, "get_track_info", lambda self, track_id, *a: (
++        self.missing.get(track_id) and (_ for _ in ()).throw(self.missing[track_id])) or track_info(self.names[track_id]))
++    return RealDownload(tmp_path)
++
++
++@pytest.mark.parametrize("parallel", [False, True])
++def test_file_that_belongs_to_a_track_with_a_new_id_stays(real_run, monkeypatch, parallel):
++    """Regression (review): the skipped file has no recorded path, so it was deleted at the second sync."""
++    if parallel:
++        real_run.downloader.global_settings["general"]["concurrent_downloads"] = 3
++        real_run.downloader._download_tracks_possibly_throttled = lambda tracks, args_list, workers, **kw: [
++            (i, real_run.downloader.download_track(**args), None) for i, args in enumerate(args_list)]
++    monkeypatch.setattr(Service, "names", {"1": "1", "2": "2", "20": "2"}, raising=False)
++    real_run.prepare(["1", "2"], {"1": "1.mp3", "2": "2.mp3"})
++    offline = {"20": RuntimeError("offline")}
++    real_run.play([1, 20])
++    for _ in range(3):
++        real_run.play([1, 20], missing=offline)  # downloading it again would fail
++    assert real_run.files() == [1, 2]
++
++
++@pytest.mark.parametrize("change, parallel, numbered", [
++    ("locked", False, False), ("locked", False, True), ("converted", False, False), ("offline", True, False),
++])
++def test_file_of_a_track_with_a_new_id_stays_if_it_cannot_be_loaded(
++        real_run, monkeypatch, capsys, change, parallel, numbered):
++    settings = real_run.downloader.global_settings
++    if parallel:  # the core's own parallel download, with files that are downloaded again
++        settings["general"].update(concurrent_downloads=3, ignore_existing_files=False)
++        settings["advanced"]["ignore_existing_files"] = False
++        monkeypatch.setattr("utils.utils.create_aiohttp_session", lambda *args, **kwargs: NoSession())
++    if numbered:
++        settings["formatting"].update(track_filename_format="{track_number}", use_playlist_position=True, enable_zfill=False)
++        real_run.downloader.download_mode = DownloadTypeEnum.playlist
++
++    def info(self, track_id, quality_tier, codec_options):
++        result = track_info(self.names[track_id])
++        if track_id == "20" and change == "locked":
++            result.error = "not available in your country"
++        if track_id == "20" and change == "converted":
++            result.codec = CodecEnum.FLAC  # downloaded as .flac, on the disk is the converted .mp3
++        return result
++
++    monkeypatch.setattr(Service, "names", {"1": "1", "2": "2", "20": "2"}, raising=False)
++    def offline(self, *args, **kwargs):
++        raise RuntimeError("offline")
++
++    monkeypatch.setattr(Service, "get_track_info", info)
++    monkeypatch.setattr(Service, "get_track_download", offline, raising=False)
++    real_run.prepare(["1", "2"], {"1": "1.mp3", "2": "2.mp3"})
++    for _ in range(3):
++        real_run.play([1, 20])
++    assert real_run.files() == [1, 2]
++    assert "Falling back to sync downloads" not in capsys.readouterr().out
++
++
++@pytest.mark.parametrize("recorded, missing", [
++    (None, {}),                                  # found again in this run
++    ("2.mp3", {"3": RuntimeError("offline")}),   # only the record knows it
++])
++def test_file_shared_by_two_tracks_stays_until_both_are_gone(real_run, monkeypatch, recorded, missing):
++    monkeypatch.setattr(Service, "names", {"1": "1", "2": "2", "3": "2"}, raising=False)
++    real_run.prepare(["1", "2"], {"1": "1.mp3", "2": "2.mp3", "3": recorded})
++    for _ in range(3):
++        real_run.play([1, 3], missing=missing)
++    assert real_run.files() == [1, 2]
++
++
++def test_track_left_out_by_the_module_keeps_its_file(run):
++    locked = [{"id": 2, "name": "Song 2", "reason": "region-locked"}]
++    run.play(range(3))
++    for _ in range(2):
++        run.play([0], num_tracks=2, excluded_tracks=locked)
++    assert run.files() == [0, 2]  # 1 was removed from the playlist, 2 is only locked
++
++
++def test_files_deleted_by_hand_end_the_waiting(run):
++    run.play(range(10))
++    run.play([0])
++    for number in range(1, 10):
++        os.remove(run.folder / "Mix" / f"{number}.mp3")
++    run.play([0])
++    assert run.sync_file() == {"tracks": {"0": "0.mp3"}, "missing": [], "size": 1}
++
++
++def test_without_cleaning_up_nothing_is_deleted(tmp_path, capsys):
++    run = Run(tmp_path, remove=False)
++    run.play(range(3))
++    for _ in range(3):
++        run.play([0, 1], num_tracks=2)
++    assert run.files() == [0, 1, 2]
++    out = capsys.readouterr().out
++    assert "2.mp3 (on disk)" in out
++    run.play([])
++    assert run.files() == [0, 1, 2]
++    assert "No file was deleted" not in capsys.readouterr().out
++
++
++def test_sync_file_with_wrong_values_does_not_stop_the_playlist(run):
++    run.play(range(3))
++    (run.folder / "Mix" / ".orpheus_sync.json").write_text('{"tracks": {"1": 5, "9": 7, "2": "2.mp3"}, "missing": ["2"]}')
++    run.play([0, 1])
++    assert run.files() == [0, 1] and set(run.manifest()) == {"0", "1"}
++
++
++@pytest.mark.parametrize("content", ["", "{", "[]", '{"tracks": []}', '{"tracks": null}', '{"tracks": {"9": null}}'])
++def test_damaged_or_empty_sync_file_deletes_nothing(run, content):
++    run.play(range(3))
++    (run.folder / "Mix" / ".orpheus_sync.json").write_text(content)
++    run.play([0, 1])
++    run.play([0, 1])
++    assert run.files() == [0, 1, 2]
++
++
++def test_sync_file_of_an_older_version_is_understood(run):
++    run.play(range(3))
++    (run.folder / "Mix" / ".orpheus_sync.json").write_text(json.dumps({"tracks": {str(n): f"{n}.mp3" for n in range(3)}}))
++    run.play([0, 1])
++    assert run.files() == [0, 1, 2]
++    run.play([0, 1])
++    assert run.files() == [0, 1]
++
++
++def test_file_in_use_does_not_stop_the_sync(run, monkeypatch, capsys):
++    run.play(range(3))
++    run.play([0, 1])
++
++    def refuse(path):
++        raise PermissionError("in use")
++
++    monkeypatch.setattr(music_downloader.os, "remove", refuse)
++    run.play([0, 1])
++    assert "Could not delete 2.mp3" in capsys.readouterr().out
++    monkeypatch.undo()
++    run.play([0, 1])
++    assert run.files() == [0, 1]
++
++
++# --- another module downloads the playlist ------------------------------------------------------
++
++def test_missing_track_is_skipped_and_the_rest_downloads(run, capsys):
++    run.play([1, 2, 3], custom_module="other", missing={"2": RuntimeError("track not available")})
++    assert run.downloaded == ["other:Song 1", "other:Song 3"]
++    out = capsys.readouterr().out
++    assert "Could not get track info for 2: main --> track not available" in out
++    log = (run.folder / "Mix" / "error.txt").read_text(encoding="utf-8")
++    assert "track not available" in log and "id=2" in log
++
++
++@pytest.mark.parametrize("artists", [[], None, [None]])
++def test_track_without_an_artist_does_not_stop_the_queue(run, monkeypatch, artists):
++    def info(self, track_id, quality_tier, codec_options):
++        result = track_info(f"Song {track_id}")
++        result.artists = artists if track_id == "1" else ["Artist"]
++        return result
++
++    monkeypatch.setattr(Service, "get_track_info", info)
++    run.play([1, 2], custom_module="other", other=OtherService(broken_searches=["Song 1"]))
++    assert run.downloaded == ["1", "other:Song 2"]
++
++
++def test_failed_search_falls_back_to_the_own_service(run, capsys):
++    run.play([1, 2, 3], custom_module="other", other=OtherService(broken_searches=["Song 2"]))
++    assert run.downloaded == ["other:Song 1", "2", "other:Song 3"]
++    assert "HTTP 500" in capsys.readouterr().out
++
++
++@pytest.mark.parametrize("error", [music_downloader.SpotifyConfigError, music_downloader.SpotifyRateLimitDetectedError])
++def test_spotify_setup_and_rate_limit_errors_still_end_the_run(run, error):
++    with pytest.raises(error):
++        run.play([1, 2], custom_module="other", missing={"1": error("stop")})
