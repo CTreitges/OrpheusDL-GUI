@@ -92,15 +92,21 @@ def ensure_mp4decrypt(project_root: Path | None = None) -> bool:
             request = urllib.request.Request(
                 url, headers={"User-Agent": "Mozilla/5.0 (OrpheusDL installer)"}
             )
-            with urllib.request.urlopen(request) as response, open(tmp_path, "wb") as tmp_out:
+            with urllib.request.urlopen(request, timeout=60) as response, open(tmp_path, "wb") as tmp_out:
                 shutil.copyfileobj(response, tmp_out)
             with zipfile.ZipFile(tmp_path) as archive:
                 member = _find_mp4decrypt_member(archive, filename)
                 if member is None:
                     print(f"[mp4decrypt] WARNING: {filename} not found inside {zip_name}")
                     return False
-                with archive.open(member) as src, open(dest, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                # The next run takes any file with this name for the finished program.
+                part = dest.with_name(dest.name + ".part")
+                try:
+                    with archive.open(member) as src, open(part, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                    part.replace(dest)
+                finally:
+                    part.unlink(missing_ok=True)
         finally:
             try:
                 tmp_path.unlink()

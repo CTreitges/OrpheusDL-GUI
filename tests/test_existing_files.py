@@ -233,22 +233,6 @@ def test_a_page_is_no_track(track, start):
     assert track.read_bytes() == OLD
 
 
-def test_the_status_counts_only_for_tracks(track):
-    """The core does not catch every failed cover or booklet, so these stay as they are."""
-    def fetch(url, file_location, **kwargs):
-        existing_files.check_response(types.SimpleNamespace(status_code=404))
-        Path(file_location).write_bytes(NEW)
-        return file_location
-
-    core = FakeCore(fetch)
-    cover = track.with_name("cover.jpg")
-    assert core.download_file("u", str(cover)) == str(cover)
-    core.Downloader()._prepare_track_download_path(str(track))
-    with pytest.raises(OSError, match="status 404"):
-        core.download_file("u", str(track))
-    assert core.download_file("u", str(cover)) == str(cover), "the check must end with the track"
-
-
 def test_parts_of_a_closed_app_are_removed_later(track):
     """Only our own names, and only when no running download can own them."""
     names = {".~0123abcd.part": True, ".~4567abcd.part": False, "Song.part": True, ".~0123abcd.part.flac": True}

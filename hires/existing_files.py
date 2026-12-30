@@ -15,7 +15,7 @@ download. It wraps the core, or raises, and then nothing is downloaded:
 
 - A track is loaded into a ``.part`` file next to its target. Only the complete
   file replaces the old one; if anything fails, the old one stays untouched.
-- An error page is no track, however large it is (:func:`check_response`).
+- A page is no track, however large it is. Error answers are refused by hires/file_download.py.
 - The app's setting counts, wherever the core looks for its own. If it is
   missing, files are skipped: a setting that gets lost must not cost music.
 
@@ -31,6 +31,8 @@ import shutil
 import threading
 import time
 import uuid
+
+from hires.file_download import put_in_place
 
 SETTING = "ignore_existing_files"
 #: The core throws away smaller tracks as broken, after they replaced the old file.
@@ -121,16 +123,6 @@ def missing_hooks(core) -> list[str]:
     ]
 
 
-def check_response(response) -> None:
-    """Raise if the server did not answer with the track; other files are not checked.
-
-    Called by gui.py's download function. Without the address in the text: it can
-    hold a token.
-    """
-    if getattr(_state, "loading", False) and response.status_code >= 400:
-        raise OSError(f"The server answered with status {response.status_code}")
-
-
 def _is_page(path) -> bool:
     with open(path, "rb") as handle:
         return handle.read(256).lstrip(b"\xef\xbb\xbf \t\r\n").lower().startswith(_PAGE_STARTS)
@@ -154,7 +146,6 @@ def _load_and_replace(target, load):
     folder = os.path.dirname(os.path.abspath(target))
     _remove_old_parts(folder)
     part = os.path.join(folder, f".~{uuid.uuid4().hex[:8]}.part")
-    _state.loading = True
     _running_parts.add(part)
     try:
         if not load(part):
@@ -164,10 +155,9 @@ def _load_and_replace(target, load):
         size = os.path.getsize(part)
         if size < MIN_TRACK_SIZE and os.path.isfile(target):
             raise OSError(f"The new file is too small ({size:,} bytes), the existing file stays")
-        os.replace(part, target)
+        put_in_place(part, target)
         return target
     finally:
-        _state.loading = False
         if os.path.isfile(part):
             try:
                 os.remove(part)
