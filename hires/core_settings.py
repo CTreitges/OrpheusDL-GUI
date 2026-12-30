@@ -13,8 +13,7 @@ The app keeps its settings under "advanced", where the core of release
 v2.0.3-hires.17 (d8f339e) reads them too. The current core reads some of them
 elsewhere (since OrpheusDL 1a914a1 and 4dbf612, August 2026) and fills those
 places with its own defaults, so what the app has stored always leads:
-:func:`add_conversion` for a download, :func:`keep_settings` for
-"Disable Subscription Checks", which the core reads when it loads a module.
+:func:`add_conversion` for a download, :func:`keep_settings` in settings.json.
 Only what the app has never stored is taken from there (:func:`take_over`).
 """
 
@@ -27,6 +26,8 @@ SUBSCRIPTION = "disable_subscription_checks"
 CONVERSION = (
     "codec_conversions", "conversion_flags", "conversion_keep_original", "ffmpeg_path", "enable_undesirable_conversions",
 )
+#: Where the current core looks for what the app keeps under "advanced".
+CORE_PLACES = (("codec_conversion", CONVERSION), ("general", (SUBSCRIPTION,)))
 
 
 def stored_globals(settings) -> dict:
@@ -42,12 +43,29 @@ def take_over(stored) -> None:
     app's default would replace it: "keep original" off, and the original is gone.
     """
     advanced = stored.setdefault("advanced", {})
-    for section, keys in (("codec_conversion", CONVERSION), ("general", (SUBSCRIPTION,))):
+    for section, keys in CORE_PLACES:
         there = stored.get(section)
         if isinstance(there, dict) and isinstance(advanced, dict):
             for key in keys:
                 if key in there:
                     advanced.setdefault(key, there[key])
+
+
+def _copy_to_core_places(stored, known) -> None:
+    """Store the app's values where this core looks, too.
+
+    A start of the core without the app drops them under "advanced". :func:`take_over`
+    would then find the core's defaults there: "keep original" off, and the original is gone.
+    """
+    advanced = stored["advanced"]
+    for section, keys in CORE_PLACES:
+        for key in keys:
+            if isinstance(advanced, dict) and key in advanced and key in known.get(section, {}):
+                place = stored.setdefault(section, {})
+                if isinstance(place, dict):
+                    # The core drops a value of another type than its default.
+                    value = advanced[key]
+                    place[key] = bool(value) if isinstance(known[section][key], bool) else value
 
 
 def keep_settings(orpheus_class) -> None:
@@ -64,9 +82,7 @@ def keep_settings(orpheus_class) -> None:
         stored = stored_globals(self.settings)
         known = self.default_global_settings
         take_over(stored)
-        advanced = stored["advanced"]
-        if SUBSCRIPTION in known.get("general", {}) and isinstance(advanced, dict) and SUBSCRIPTION in advanced:
-            stored.setdefault("general", {})[SUBSCRIPTION] = bool(advanced[SUBSCRIPTION])
+        _copy_to_core_places(stored, known)
         for section, values in stored.items():
             if isinstance(values, dict):
                 for key, value in values.items():

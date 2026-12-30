@@ -49,9 +49,9 @@ def _differences(expected, found):
 
 @pytest.mark.parametrize("start", [0, 1])
 def test_every_saved_setting_is_still_in_the_file(restarts, start):
-    # The current core has a place of its own for this one; there the app's value takes over.
-    changed = _differences(restarts["saved"], restarts["starts"][start]["stored"]) - {"general.disable_subscription_checks"}
-    assert changed == set()
+    # The current core has places of its own for these; there the app's values take over.
+    places = {"general.disable_subscription_checks"} | {f"codec_conversion.{key}" for key in core_settings.CONVERSION}
+    assert _differences(restarts["saved"], restarts["starts"][start]["stored"]) - places == set()
 
 
 @pytest.mark.parametrize("start", [0, 1])
@@ -105,6 +105,14 @@ def test_conversion_uses_format_bitrate_and_ffmpeg_of_the_app(restarts, start):
 @pytest.mark.parametrize("start", [0, 1])
 def test_the_subscription_check_stays_off(restarts, start):
     assert restarts["starts"][start]["subscription check off"] is True
+
+
+def test_the_choice_survives_a_start_of_the_core_without_the_app(restarts):
+    """That start drops what the app keeps under "advanced"; the core's default would delete the original."""
+    after = restarts["after the core alone"]
+    assert after["shown"]["advanced"]["conversion_keep_original"] is True
+    assert after["converted"] == restarts["starts"][1]["converted"]
+    assert after["subscription check off"] is True
 
 
 @pytest.mark.parametrize("start", [0, 1])
@@ -192,10 +200,18 @@ def test_what_the_app_has_stored_leads_for_the_subscription_check():
     assert stored["general"] == {"disable_subscription_checks": True}
 
 
-def test_the_released_core_gets_no_second_subscription_setting():
-    stored = {"general": {}, "advanced": {"disable_subscription_checks": True}}
-    _known_to_the_core({"global": stored}, {"general": {}, "advanced": {"disable_subscription_checks": False}})
-    assert stored["general"] == {}
+def test_the_released_core_gets_no_second_copy_of_a_setting():
+    advanced = {"disable_subscription_checks": True, "conversion_keep_original": True}
+    stored = {"general": {}, "advanced": advanced}
+    _known_to_the_core({"global": stored}, {"general": {}, "advanced": dict.fromkeys(advanced, False)})
+    assert stored == {"general": {}, "advanced": advanced}
+
+
+def test_a_section_of_another_kind_stops_no_start():
+    """The core replaces it with its defaults."""
+    stored = {"general": [], "advanced": {"disable_subscription_checks": True}}
+    _known_to_the_core({"global": stored}, {"general": {"disable_subscription_checks": False}, "advanced": {}})
+    assert stored["general"] == []
 
 
 def test_only_missing_settings_are_taken_over():

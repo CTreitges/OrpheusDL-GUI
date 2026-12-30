@@ -26,6 +26,7 @@ from orpheus.core import Orpheus  # noqa: E402
 from orpheus.music_downloader import Downloader  # noqa: E402
 from utils.models import CodecEnum, Oprinter  # noqa: E402
 
+core_alone = Orpheus.update_module_storage
 if mode == "with":
     core_settings.keep_settings(Orpheus)
     core_settings.keep_settings(Orpheus)  # gui.py calls it in two places
@@ -124,6 +125,14 @@ with contextlib.redirect_stdout(io.StringIO()):
     results["schema"] = schema
 
     if mode == "with":
+        # Once "python orpheus.py" instead of the app, then the app again.
+        protected, Orpheus.update_module_storage = Orpheus.update_module_storage, core_alone
+        Orpheus()
+        Orpheus.update_module_storage = protected
+        results["after the core alone"] = start()
+        app.save(results["chosen"])
+        Orpheus()
+
         # The same choice made without this app: only where the current core has it.
         data = json.loads(app.settings_file.read_text(encoding="utf-8"))
         advanced = data["global"]["advanced"]

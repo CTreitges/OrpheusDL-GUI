@@ -559,6 +559,9 @@ class TestHideCodes:
         ("see https://h.example/cb#access_token=s3cret", "see https://h.example/cb?…"),
         ("https://h.example/a?b?sig=s3cret", "https://h.example/a?b?…"),
         ('{"message": "see https://h.example/a?sig=s3cret"}', '{"message": "see https://h.example/a?…"}'),
+        ("https://h.example/a?q=Don't&sig=s3cret", "https://h.example/a?…"),
+        (r'{"message": "bad \"https://h.example/a?sig=s3cret\" here"}', r'{"message": "bad \"https://h.example/a?…\" here"}'),
+        (r"https://h.example/a?b=1\u0026sig=s3cret", "https://h.example/a?…"),
         ("What now? a = b", "What now? a = b"),
         ("https://h.example/song/1", "https://h.example/song/1"),
     ])
@@ -636,7 +639,7 @@ class TestHideCodes:
 # --- Every line the real core prints with the text of an exception ---
 
 #: What the core calls an exception, or its raw text, where it prints one.
-RAW_ERRORS = {"e", "download_e", "error_msg"}
+RAW_ERRORS = {"e", "download_e", "error_msg", "msg", "track_error"}
 
 
 def _lines_with_a_raw_error(source):

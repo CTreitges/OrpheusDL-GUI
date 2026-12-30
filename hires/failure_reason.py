@@ -25,8 +25,9 @@ UNAVAILABLE_RESULT = "This song is unavailable."
 RATE_LIMITED_RESULT = "RATE_LIMITED"
 MAX_LISTED = 200  # characters of a reason in the failed list
 MAX_TEXT = 5000  # 320 KB of brackets would keep the core's simplifier busy for some 40 seconds
-#: Behind an address or a path: "?api_token=...". That part can hold a sign-in code.
-_QUERY = re.compile(r"""[?#][^\s"'<>?#=]*=[^\s"'<>]*""")
+#: Behind an address or a path: "?api_token=...". That part can hold a sign-in code. It may
+#: contain an apostrophe; a backslash belongs to it unless it escapes the closing quote in JSON.
+_QUERY = re.compile(r"""[?#][^\s"'<>?#=]*=(?:[^\s"<>\\]|\\(?!"))*""")
 
 _state = threading.local()
 
