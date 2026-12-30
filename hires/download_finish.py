@@ -144,6 +144,8 @@ def _log_summary(summary: ac.FolderSummary, target: str, log: Callable[[str], No
         elif result.status == "skipped" and result.reason == "target file exists":
             log(f"|GRAY|[Target format] {name}: kept as downloaded, "
                 f"{os.path.basename(result.output or '')} already exists (downloaded again?)|RESET|")
+        elif result.status == "skipped" and not result.reason.startswith("already"):
+            log(f"|GRAY|[Target format] {name}: {result.reason}|RESET|")
 
 
 def _touched_since(path: str, since: float) -> bool:

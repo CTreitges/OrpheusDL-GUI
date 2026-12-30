@@ -114,8 +114,8 @@ HELP: Dict[str, HelpEntry] = {
         text=(
             "Converts every finished download to WAV, FLAC or AIFF. Sample rate and bit depth stay as they "
             "arrived (never upsampled), tags and cover are copied, and the original is only replaced once "
-            "the new file checked out. Dolby Atmos files are left alone. 'Convert folder…' does the same "
-            "for files you already have."
+            "the new file checked out. Dolby Atmos files and files with chapters "
+            "are left alone. 'Convert folder…' does the same for files you already have."
         ),
         recommendation=(
             "off or FLAC for most DJ software (rekordbox, Serato, Traktor, Engine DJ read FLAC). AIFF if a "

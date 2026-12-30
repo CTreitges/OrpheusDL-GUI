@@ -193,11 +193,13 @@ from any tab:
 | Rule | Why |
 |------|-----|
 | Sample rate and bit depth stay as they arrived; lossy sources become 16 bit | No upsampling: a bigger number would not mean better sound |
-| ffmpeg writes a `.part` file; it is checked (sample rate, bit depth, length ±50 ms) and tagged before it replaces the original | A failed or cut conversion never costs the original |
+| ffmpeg writes a `.part` file; it is checked (sample rate, bit depth, channels, length ±50 ms), tagged and flushed to the disk before it replaces the original | A failed or cut conversion, or a power cut, never costs the original |
 | All tags and covers are copied with mutagen: ID3 → WAV/AIFF frame by frame (Serato cue points, ratings, lyrics included); from FLAC/MP4 every field keeps its name (`TXXX` or Vorbis comment) | ffmpeg's WAV writer cannot store a cover; DJ software reads the ID3 chunk |
-| A tag the new format cannot hold (e.g. Serato's binary cue frames into FLAC) keeps the original next to the copy, with a log line | Never delete the only file that still has it |
+| Tags in a second place (RIFF INFO, AIFF text chunks, APEv2, ID3 on raw AAC) fill the gaps of the main tag; where they contradict it, the original stays | mutagen hands over one tag per file, the rest used to vanish |
+| Files with chapters (audiobooks) are skipped | WAV, FLAC and AIFF have no place for them |
+| Anything the new format cannot hold (Serato's binary cue frames into FLAC, cue sheets, `cue`/`bext`/`smpl` chunks, AIFF markers) keeps the original next to the copy, with a log line | Never delete the only file that still has it |
 | Lossy sources (AAC, MP3, Opus, Vorbis) are converted with a note in the log | A WAV of a 160 kbit/s stream is still 160 kbit/s, just bigger |
-| Dolby Atmos / more than two channels, and float or 32-bit sources into FLAC, are skipped; float WAV/AIFF stay float at their width | WAV would fold Atmos to stereo; FLAC cannot hold them losslessly |
+| Dolby Atmos / more than two channels, every codec the app does not know (an Atmos `.m4a` can say "2 channels"), and float or 32-bit sources into FLAC, are skipped; float WAV/AIFF stay float at their width | WAV would fold Atmos to stereo; FLAC cannot hold them losslessly |
 | Only paths that did not exist when the download started, and were created since, are touched | A library file another program re-tagged meanwhile is never converted or deleted |
 | One converter per target file; the result never replaces an existing file | The download hook and "Convert folder…" can run side by side safely |
 | `.m3u` playlists written by the same download point at the new files | Playlist imports keep working |
@@ -609,7 +611,7 @@ free of tkinter and can be tested headlessly:
 | `queue_panel.py` | Widgets of the grouped Queue tab |
 | `playlists_panel.py`, `port_panel.py` | Widgets of the Playlists and Port tabs |
 | `help_widget.py`, `dialogs.py`, `ui_style.py` | "?" marker and tooltip, confirmation dialog, palette |
-| `audio_convert.py`, `audio_tags.py` | Target format: probing, conversion with checks, tags and cover |
+| `audio_convert.py`, `audio_tags.py`, `audio_side_data.py` | Target format: probing, conversion with checks, tags and cover, data outside the main tag |
 | `download_finish.py` | After every download: actual quality, target format, `.m3u` fix-up |
 | `convert_job.py`, `convert_panel.py` | "Convert folder…": worker job and its dialog |
 | `integration.py` | The bridge into `gui.py` |

@@ -8,14 +8,17 @@ Three promises, each enforced here rather than hoped for:
   hold losslessly -- floating point or 32 bit integer into FLAC -- is skipped.
 * **Never replace the original without a good result.** ffmpeg writes to a
   ``.part`` file next to the target; that file is probed (sample rate, bit
-  depth, length) and tagged before it is renamed into place, and only then is
-  the original removed -- unless "Keep original" is on.
+  depth, length), tagged and flushed to the disk before it is renamed into
+  place, and only then is the original removed -- unless "Keep original" is
+  on, or something in it has no place in the new file.
 * **Say when it cannot get better.** A lossy source (AAC, MP3, Opus, Vorbis)
   is converted but flagged: a WAV made from 256 kbit/s AAC is still 256 kbit/s
   AAC, just bigger.
 
 Spatial audio (Dolby Atmos, more than two channels) is left as it is: a WAV
-would fold it down to stereo.
+would fold it down to stereo. The channel count alone does not tell -- an
+Atmos ``.m4a`` can say 2 -- so only the codecs listed below are converted.
+Files with chapters (audiobooks) are left alone too.
 
 Context7: ffmpeg muxer options checked against the local binary
 (``ffmpeg -h muxer=wav`` / ``muxer=aiff``, ffmpeg 9.0).
@@ -23,6 +26,7 @@ Context7: ffmpeg muxer options checked against the local binary
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -32,7 +36,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from .audio_tags import read_tags, write_tags
+from .audio_side_data import wav_format_tag
+from .audio_tags import TagSet, read_tags, write_tags
 
 PLAYLIST_EXTENSIONS = (".m3u", ".m3u8")
 
@@ -44,14 +49,16 @@ TARGET_CHOICES = (TARGET_OFF,) + TARGET_FORMATS
 TARGET_EXTENSION = {"wav": ".wav", "flac": ".flac", "aiff": ".aiff"}
 _SAME_FORMAT_EXTENSIONS = {"wav": {".wav"}, "flac": {".flac"}, "aiff": {".aif", ".aiff"}}
 
-#: What may be converted at all. Video, AC-3/E-AC-3 and other spatial
-#: containers stay out on purpose (see module docstring).
+#: What may be converted at all; .m4a and .wav are checked for their codec too.
 CONVERTIBLE_EXTENSIONS = frozenset(
     {".flac", ".m4a", ".mp3", ".opus", ".ogg", ".wav", ".aif", ".aiff", ".aac"}
 )
 LOSSY_CODECS = frozenset({"aac", "mp3", "opus", "vorbis"})
 #: Everything not in here counts as lossy (AC-3, E-AC-3, unknown codecs).
 LOSSLESS_CODECS = frozenset({"flac", "alac", "pcm"})
+#: AAC in an MP4: MPEG-4 audio and the MPEG-2 profiles. Other "mp4a" types are
+#: not AAC (mp4a.a5/a6 is Dolby, mp4a.a9 is DTS).
+_MP4_AAC = ("mp4a.40", "mp4a.66", "mp4a.67", "mp4a.68")
 
 #: How far the converted length may drift from the source. Lossless decoding
 #: is sample exact; lossy decoders add or trim encoder padding.
@@ -116,7 +123,8 @@ def probe(path: str) -> Optional[AudioInfo]:
     }.get(kind)
     if kind in ("mp4", "easymp4"):
         raw = str(getattr(info, "codec", "") or "").lower()
-        codec = "alac" if raw.startswith("alac") else "aac" if raw.startswith("mp4a") else raw
+        codec = "alac" if raw.startswith("alac") else (
+            "aac" if raw == "mp4a" or raw.startswith(_MP4_AAC) else raw)
     if not codec:
         return None
     bits = getattr(info, "bits_per_sample", None) or None
@@ -125,7 +133,10 @@ def probe(path: str) -> Optional[AudioInfo]:
     is_float = False
     if codec == "pcm" and kind == "wave":
         # mutagen reports the width; the format tag tells float from integer.
-        is_float = _wav_is_float(path)
+        tag = wav_format_tag(path)
+        is_float = tag == 3
+        if tag not in (1, 3):
+            codec = f"wav-{tag or 0:#06x}"  # AC-3, ADPCM, ... in a WAV
     elif codec == "pcm" and kind == "aiff":
         float_bits = _aiff_float_bits(path)
         if float_bits:
@@ -160,22 +171,6 @@ def _aiff_float_bits(path: str) -> Optional[int]:
                 handle.seek(size + (size & 1), 1)
     except OSError:
         return None
-
-
-def _wav_is_float(path: str) -> bool:
-    """True for WAVE_FORMAT_IEEE_FLOAT (3), also inside WAVE_FORMAT_EXTENSIBLE."""
-    try:
-        with open(path, "rb") as handle:
-            head = handle.read(4096)
-    except OSError:
-        return False
-    at = head.find(b"fmt ")
-    if at < 0 or len(head) < at + 10:
-        return False
-    tag = int.from_bytes(head[at + 8:at + 10], "little")
-    if tag == 0xFFFE and len(head) >= at + 34:  # extensible: sub-format GUID
-        tag = int.from_bytes(head[at + 32:at + 34], "little")
-    return tag == 3
 
 
 def describe(info: Optional[AudioInfo]) -> str:
@@ -253,6 +248,9 @@ def convert_file(
         return ConvertResult(source, "failed", reason="could not read the audio stream")
     if info.channels > 2:
         return ConvertResult(source, "skipped", reason="spatial audio is kept as it is")
+    if info.codec not in LOSSLESS_CODECS | LOSSY_CODECS:
+        return ConvertResult(source, "skipped", reason=f"unknown format {info.codec}, may be spatial "
+                                                       "audio (Dolby) — kept as it is")
     codec_args = ffmpeg_arguments(info, target)
     if codec_args is None:
         return ConvertResult(source, "skipped",
@@ -261,14 +259,22 @@ def convert_file(
     output = output_path_for(source, target)
     if _target_exists(output, target):
         return ConvertResult(source, "skipped", output=output, reason="target file exists")
+    try:
+        tags = read_tags(source)
+    except Exception as exc:
+        return ConvertResult(source, "failed", reason=f"could not read the tags: {exc}")
+    if tags.chapters:
+        return ConvertResult(source, "skipped",
+                             reason=f"has chapters, which {target.upper()} cannot hold — kept as it is")
     with _claim(output) as claimed:
         if not claimed:
             return ConvertResult(source, "skipped", output=output,
                                  reason="already being converted (download or Convert folder)")
-        return _convert_claimed(source, target, info, codec_args, output, keep_original, ffmpeg, cancel)
+        return _convert_claimed(source, target, info, tags, codec_args, output,
+                                keep_original, ffmpeg, cancel)
 
 
-def _convert_claimed(source, target, info, codec_args, output, keep_original, ffmpeg, cancel):
+def _convert_claimed(source, target, info, tags: TagSet, codec_args, output, keep_original, ffmpeg, cancel):
     partial = f"{output}.{os.getpid()}-{threading.get_ident()}.part"
     command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", source,
                "-map", "0:a:0", "-map_metadata", "-1", "-vn", *codec_args, "-f", target, partial]
@@ -282,7 +288,7 @@ def _convert_claimed(source, target, info, codec_args, output, keep_original, ff
     lost: List[str] = []
     if problem is None:
         try:
-            lost = write_tags(partial, target, read_tags(source))
+            lost = write_tags(partial, target, tags)
         except Exception as exc:
             problem = f"could not copy the tags: {exc}"
     if problem is not None:
@@ -293,6 +299,7 @@ def _convert_claimed(source, target, info, codec_args, output, keep_original, ff
         _remove_quietly(partial)
         return ConvertResult(source, "skipped", output=output, reason="target file exists")
     try:
+        _flush(partial)
         _rename_no_replace(partial, output)
     except OSError as exc:
         _remove_quietly(partial)
@@ -308,6 +315,11 @@ def _convert_claimed(source, target, info, codec_args, output, keep_original, ff
 
     removed = False
     if not keep_original:
+        try:
+            _flush_name(output)
+        except OSError as exc:
+            return ConvertResult(source, "converted", output=output, lossy_source=info.is_lossy,
+                                 reason=f"original kept: the disk did not confirm the new file ({exc})")
         try:
             os.remove(source)
             removed = True
@@ -327,6 +339,8 @@ def _verify(partial: str, source: AudioInfo, target: str) -> Optional[str]:
         return f"sample rate changed ({source.sample_rate} → {result.sample_rate})"
     if result.is_float != source.is_float:
         return "sample format changed (float ↔ integer)"
+    if result.channels < source.channels:
+        return f"channels changed ({source.channels} → {result.channels})"
     if source.bits and result.bits != source.bits:
         return f"bit depth changed ({source.bits} → {result.bits})"
     tolerance = LOSSY_TOLERANCE_SEC if source.is_lossy else LOSSLESS_TOLERANCE_SEC
@@ -357,6 +371,44 @@ def _run(command: List[str], cancel: Optional[threading.Event]) -> Optional[str]
         text = b"".join(stderr_lines).decode("utf-8", "replace").strip().splitlines()
         return f"ffmpeg failed: {text[-1][:200]}" if text else "ffmpeg failed"
     return None
+
+
+def _flush(path: str) -> None:
+    """Have the system write ``path`` to the disk now; raises when it cannot."""
+    with open(path, "r+b") as handle:  # Windows only flushes a handle it may write to
+        if sys.platform == "darwin":  # fsync leaves the data in the drive's own cache there
+            import fcntl
+
+            try:
+                fcntl.fcntl(handle.fileno(), fcntl.F_FULLFSYNC)
+                return
+            except OSError:  # network drives do not know it
+                pass
+        os.fsync(handle.fileno())
+
+
+#: A file system that cannot flush a folder says so with one of these.
+_NO_FOLDER_FLUSH = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EBADF,
+                    errno.EACCES, errno.EPERM}
+
+
+def _flush_name(path: str) -> None:
+    """Have the system write the new name of ``path`` too, not only its data.
+
+    Windows cannot flush a folder; flushing the renamed file covers its name.
+    """
+    if sys.platform == "win32":
+        _flush(path)
+        return
+    try:
+        folder = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except OSError as exc:
+        if exc.errno not in _NO_FOLDER_FLUSH:
+            raise
 
 
 def _remove_quietly(path: str) -> None:
