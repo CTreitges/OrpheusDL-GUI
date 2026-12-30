@@ -14,14 +14,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-#: Chunks that hold the audio itself, padding, or the ID3 tag mutagen reads.
-_WAV_PLAIN = {b"fmt ", b"data", b"fact", b"PEAK", b"id3 ", b"ID3 ", b"JUNK", b"junk", b"PAD ", b"FLLR"}
-_AIFF_PLAIN = {b"COMM", b"SSND", b"FVER", b"ID3 ", b"CHAN", b"FLLR"}
+#: Chunks that hold the audio itself or padding.
+_WAV_PLAIN = {b"fmt ", b"data", b"fact", b"PEAK", b"JUNK", b"junk", b"PAD ", b"FLLR"}
+_AIFF_PLAIN = {b"COMM", b"SSND", b"FVER", b"CHAN", b"FLLR"}
 
 _INFO_NAMES = {
     b"INAM": "title", b"IART": "artist", b"IPRD": "album", b"ICMT": "comment", b"ICRD": "date",
     b"IGNR": "genre", b"ITRK": "tracknumber", b"IPRT": "tracknumber", b"ICOP": "copyright",
     b"ISFT": "encoder", b"ITCH": "encodedby", b"ILNG": "language",
+    b"ISRC": "source",  # RIFF: who supplied it, not the ISRC code
 }
 _AIFF_NAMES = {b"NAME": "title", b"AUTH": "artist", b"(c) ": "copyright", b"ANNO": "comment"}
 
@@ -65,7 +66,10 @@ def chunks(path: str) -> Tuple[bytes, List[Tuple[bytes, int, int]]]:
             handle.seek(at)
             header = handle.read(8)
             if len(header) < 8 or not header[:4].strip(b"\0"):
-                if header.strip(b"\0"):
+                rest = header
+                while rest and not rest.strip(b"\0"):
+                    rest = handle.read(1 << 20)
+                if rest:
                     found.append((b"????", at, end - at))
                 break
             size = min(int.from_bytes(header[4:8], order), end - at - 8)
@@ -96,15 +100,33 @@ def wav_format_tag(path: str) -> Optional[int]:
     return None
 
 
-def read_chunks(path: str) -> SideData:
-    """Text and markers in the chunks of a WAV or AIFF; empty for other files."""
+def open_audio(path: str):
+    """``mutagen.File``, except that it takes a raw AAC with an ID3 tag for an MP3."""
+    import mutagen
+    from mutagen.aac import AAC
+
+    return AAC(path) if path.lower().endswith(".aac") else mutagen.File(path)
+
+
+def read_chunks(path: str, has_id3: bool) -> SideData:
+    """Text and markers in the chunks of a WAV or AIFF; empty for other files.
+
+    ``has_id3``: mutagen read an ID3 chunk. It takes one at most, and none that
+    is damaged or lies behind the size the header names.
+    """
     side = SideData()
+    id3_left = 1 if has_id3 else 0
     form, found = chunks(path)
     plain = _WAV_PLAIN if form == b"WAVE" else _AIFF_PLAIN
     for chunk_id, offset, size in found:
         if chunk_id in plain or not size:
             continue
         name = _printable(chunk_id)
+        if name.upper() == "ID3":
+            id3_left -= 1
+            if id3_left < 0:
+                side.dropped.append("unreadable ID3 chunk")
+            continue
         if form == b"WAVE" and chunk_id == b"LIST":
             data = read_chunk(path, offset, size)
             if data[:4] == b"INFO":

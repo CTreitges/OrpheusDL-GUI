@@ -36,7 +36,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from .audio_side_data import wav_format_tag
+from .audio_side_data import open_audio, wav_format_tag
 from .audio_tags import TagSet, read_tags, write_tags
 
 PLAYLIST_EXTENSIONS = (".m3u", ".m3u8")
@@ -107,10 +107,8 @@ class FolderSummary:
 
 def probe(path: str) -> Optional[AudioInfo]:
     """Stream facts of ``path`` read with mutagen, or ``None`` if unreadable."""
-    import mutagen
-
     try:
-        audio = mutagen.File(path)
+        audio = open_audio(path)
     except Exception:
         return None
     if audio is None or getattr(audio, "info", None) is None:
@@ -311,7 +309,7 @@ def _convert_claimed(source, target, info, tags: TagSet, codec_args, output, kee
         # the only file that still has them.
         names = ", ".join(sorted(set(lost))[:6])
         return ConvertResult(source, "converted", output=output, lossy_source=info.is_lossy,
-                             reason=f"original kept: {names} cannot be stored in {target.upper()}")
+                             reason=f"original kept: {target.upper()} copy is without {names}")
 
     removed = False
     if not keep_original:
@@ -388,8 +386,8 @@ def _flush(path: str) -> None:
 
 
 #: A file system that cannot flush a folder says so with one of these.
-_NO_FOLDER_FLUSH = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EBADF,
-                    errno.EACCES, errno.EPERM}
+_NO_FOLDER_FLUSH = {getattr(errno, name, None) for name in (
+    "EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EBADF", "EACCES", "EPERM")}
 
 
 def _flush_name(path: str) -> None:

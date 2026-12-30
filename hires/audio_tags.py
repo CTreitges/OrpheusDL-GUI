@@ -18,6 +18,7 @@ Nothing may get lost on the way, so there is no whitelist:
 * What the target cannot hold (binary ID3 frames in FLAC, odd MP4 atoms, cue
   sheets, markers) is reported by :func:`write_tags`; the caller then keeps
   the original. A file with chapters is not converted at all.
+* The new file is read back: whatever did not arrive is reported as well.
 
 Context7: mutagen (quodlibet/mutagen) -- FLAC.add_picture/Picture, AIFF/WAVE
 ``add_tags`` with ``mutagen.id3.ID3`` tags.
@@ -31,7 +32,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from .audio_side_data import mp4_tracks, read_chunks
+from .audio_side_data import mp4_tracks, open_audio, read_chunks
 
 #: Neutral name (Vorbis comment style) <-> ID3 text frame.
 _ID3_TEXT = {
@@ -89,7 +90,6 @@ class TagSet:
 
 def read_tags(path: str) -> TagSet:
     """Everything ``path`` carries; an empty set when it has no tags."""
-    import mutagen
     from mutagen.aac import AAC
     from mutagen.aiff import AIFF
     from mutagen.flac import FLAC
@@ -98,7 +98,7 @@ def read_tags(path: str) -> TagSet:
     from mutagen.mp4 import MP4
     from mutagen.wave import WAVE
 
-    audio = mutagen.File(path)  # raises on a broken file: the caller keeps the original
+    audio = open_audio(path)  # raises on a broken file: the caller keeps the original
     if audio is None:
         return TagSet()
     tags = getattr(audio, "tags", None)
@@ -126,13 +126,15 @@ def read_tags(path: str) -> TagSet:
                 result.covers.append(cover)
             else:
                 result.dropped.append("unreadable cover")
+    if result.id3 is None:
+        _split_numbers(result.fields)
 
     if isinstance(audio, (AAC, FLAC)):
         _merge(result, _stray_id3(path), "ID3")
     if isinstance(audio, (AAC, MP3)):
         _merge(result, _from_ape(path), "APEv2")
     if isinstance(audio, (WAVE, AIFF)):
-        side = read_chunks(path)
+        side = read_chunks(path, has_id3=tags is not None)
         _merge(result, TagSet(fields=_split_numbers(side.fields), dropped=side.dropped), "INFO")
     if any(re.fullmatch(r"chapter\d+", name) for name in result.fields):
         result.chapters = True
@@ -140,11 +142,29 @@ def read_tags(path: str) -> TagSet:
 
 
 def write_tags(path: str, kind: str, tags: TagSet) -> List[str]:
-    """Write ``tags`` into ``path`` (a fresh ``kind`` file); returns what did not fit.
+    """Write ``tags`` into ``path`` (a fresh ``kind`` file); returns what did not arrive.
 
     ``kind`` is ``"flac"``, ``"wav"`` or ``"aiff"`` -- given explicitly because
     the file is still a temporary ``.part`` file. Raises on a write error.
     """
+    lost = _write(path, kind, tags)
+    arrived = read_tags(path)
+    for name, values in tags.fields.items():
+        have = arrived.fields.get(name, [])
+        if name == "lyrics":  # several texts become one
+            missing = any(v not in "\n".join(have) for v in values)
+        elif name in ("date", "originaldate"):  # an ID3 timestamp has a space for the T
+            missing = not {v.replace("T", " ") for v in values} <= {h.replace("T", " ") for h in have}
+        else:
+            missing = not set(values) <= set(have)
+        if missing:
+            lost.append(name)
+    if not {c.data for c in tags.covers} <= {c.data for c in arrived.covers}:
+        lost.append("cover")
+    return lost
+
+
+def _write(path: str, kind: str, tags: TagSet) -> List[str]:
     if kind == "flac":
         from mutagen.flac import FLAC
 
@@ -152,7 +172,10 @@ def write_tags(path: str, kind: str, tags: TagSet) -> List[str]:
         if audio.tags is None:
             audio.add_tags()
         for name, values in tags.fields.items():
-            audio.tags[name] = list(values)
+            try:
+                audio.tags[name] = list(values)
+            except ValueError:  # a name FLAC does not allow; the read-back reports it
+                pass
         for cover in tags.covers:
             audio.add_picture(_picture_from_cover(cover))
         audio.save()
@@ -197,7 +220,7 @@ def _merge(result: TagSet, other: TagSet, label: str) -> None:
             result.fields[name] = list(values)
             result.added[name] = list(values)
         elif name != "encoder" and not all(_covered(name, v, result.fields[name]) for v in values):
-            result.dropped.append(f"{label} {name}")
+            result.dropped.append(f"{label} {name} (differs from the main tag)")
     for cover in other.covers:
         if all(cover.data != have.data for have in result.covers):
             if result.id3 is None:
@@ -217,13 +240,20 @@ def _covered(name: str, value: str, have: List[str]) -> bool:
 
 
 def _split_numbers(fields: Tags) -> Tags:
-    """``tracknumber: 3/12`` -> number and total, as every other reader gives them."""
+    """``tracknumber: 3/12`` -> number and total, each value once (``03`` is ``3``)."""
     for base in ("track", "disc"):
-        number, slash, total = (fields.get(f"{base}number") or [""])[0].partition("/")
-        if slash:
-            fields[f"{base}number"] = [number]
-            if total:
-                fields[f"{base}total"] = [total]
+        numbers: Dict[str, str] = {}
+        totals: Dict[str, str] = {}
+        for value in fields.get(f"{base}number", []):
+            number, _, total = value.partition("/")
+            numbers.setdefault(number.strip().lstrip("0"), number.strip())
+            if total.strip():
+                totals.setdefault(total.strip().lstrip("0"), total.strip())
+        for value in fields.get(f"{base}total", []):
+            totals.setdefault(value.strip().lstrip("0"), value.strip())
+        for name, values in ((f"{base}number", numbers), (f"{base}total", totals)):
+            if values:
+                fields[name] = list(values.values())
     return fields
 
 
@@ -293,7 +323,7 @@ def _from_id3(id3) -> TagSet:
             out[f"{base}number"] = [number]
             if total:
                 out[f"{base}total"] = [total]
-        elif frame_id.startswith("T"):
+        elif frame_id.startswith("T") and hasattr(frame, "text"):  # not TIPL/TMCL: pairs of names
             name = _ID3_NAME.get(frame_id, frame_id.lower())
             out.setdefault(name, []).extend(str(t) for t in frame.text)
         elif frame_id == "COMM":
@@ -317,17 +347,27 @@ def _from_mp4(tags) -> TagSet:
 
     result = TagSet()
     out = result.fields
+    if getattr(tags, "_failed_atoms", None):  # mutagen could not read these
+        result.dropped.append("unreadable MP4 tags")
+
+    def add(name: str, texts: List[str]) -> None:
+        """Atom and free-form field can share a name; keep both values."""
+        have = out.setdefault(name, [])
+        have.extend(t for t in texts if t not in have)
+
     for atom, values in tags.items():
+        if isinstance(values, bool):  # cpil, pgap
+            values = [values]
         if atom in _MP4_ATOMS:
-            out[_MP4_ATOMS[atom]] = [str(v) for v in values]
+            add(_MP4_ATOMS[atom], [str(v) for v in values])
         elif atom in ("trkn", "disk"):
             number, total = (tuple(values[0]) + (0, 0))[:2] if values else (0, 0)
             base = "track" if atom == "trkn" else "disc"
-            out[f"{base}number"] = [str(number)]
+            add(f"{base}number", [str(number)])
             if total:
-                out[f"{base}total"] = [str(total)]
+                add(f"{base}total", [str(total)])
         elif atom == "tmpo":
-            out["bpm"] = [str(v) for v in values]
+            add("bpm", [str(v) for v in values])
         elif atom == "covr":
             for cover in values:
                 mime = "image/png" if getattr(cover, "imageformat", None) == MP4Cover.FORMAT_PNG else "image/jpeg"
@@ -346,9 +386,10 @@ def _from_mp4(tags) -> TagSet:
                 else:
                     texts.append(str(value))
             if texts:
-                out[_VORBIS_ALIASES.get(name, name)] = texts
-        elif all(isinstance(v, (str, int, bool)) for v in values):
-            out[atom.replace("\xa9", "").lower()] = [str(int(v)) if isinstance(v, bool) else str(v) for v in values]
+                add(_VORBIS_ALIASES.get(name, name), texts)
+        elif atom.replace("\xa9", "").isprintable() and all(isinstance(v, (str, int, bool)) for v in values):
+            name = "compilation" if atom == "cpil" else atom.replace("\xa9", "").lower()
+            add(name, [str(int(v)) if isinstance(v, bool) else str(v) for v in values])
         else:
             result.unportable.append(atom)
     return result
@@ -403,11 +444,14 @@ def _fill_id3(id3, tags: Tags, covers: List[Cover]) -> None:
                 stored = [str(stamp) for stamp in frame.text]
                 if stored != [v.replace("T", " ") for v in values]:  # no ID3 timestamp: keep the words too
                     id3.add(frames.TXXX(encoding=3, desc=name.upper(), text=list(values)))
-                if not any(stored):
+                if not all(re.match(r"\d{4}", v) for v in values):  # "01.05.2020" would be the year 1
                     continue
             id3.add(frame)
         else:
             id3.add(frames.TXXX(encoding=3, desc=name.upper(), text=list(values)))
     for cover in covers:
-        id3.add(frames.APIC(encoding=3, mime=cover.mime, type=cover.kind,
-                            desc=cover.description, data=cover.data))
+        frame = frames.APIC(encoding=3, mime=cover.mime, type=cover.kind,
+                            desc=cover.description, data=cover.data)
+        while frame.HashKey in id3:  # same description: mutagen would replace the first picture
+            frame.salt += " "
+        id3.add(frame)

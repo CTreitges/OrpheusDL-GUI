@@ -151,6 +151,147 @@ class TestMarkersAndBlocks:
         assert kept(ac.convert_file(source, "wav", ffmpeg=FFMPEG), "cue sheet")
 
 
+    def test_convert_loss_flac_application_block_keeps_the_original(self, tmp_path):
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=0.5)
+        data = open(source, "rb").read()
+        block = b"\x02" + (8).to_bytes(3, "big") + b"riffDATA"  # type 2 = APPLICATION
+        with open(source, "wb") as handle:  # right behind the stream info
+            handle.write(data[:42] + block + data[42:])
+        assert kept(ac.convert_file(source, "wav", ffmpeg=FFMPEG), "application")
+
+    @pytest.mark.parametrize("raw", [b"id3 \x0a\0\0\0damaged...", b"\0" * 8 + b"LIST"])
+    def test_convert_loss_chunks_nobody_can_read_keep_the_original(self, tmp_path, raw):
+        source = small_wav(tmp_path)
+        with open(source, "ab") as handle:
+            handle.write(raw)
+        assert kept(ac.convert_file(source, "flac", ffmpeg=FFMPEG))
+
+    def test_convert_loss_a_second_id3_chunk_keeps_the_original(self, tmp_path):
+        from mutagen.id3 import TIT2
+        from mutagen.wave import WAVE
+
+        source = small_wav(tmp_path)
+        wav = WAVE(source)
+        wav.add_tags()
+        wav.tags.add(TIT2(encoding=3, text=["Tone"]))
+        wav.save()
+        add_chunk(source, b"id3 ", b"ID3\x04\0\0\0\0\0\0")
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "ID3 chunk")
+
+    def test_convert_loss_damaged_info_keeps_the_original(self, tmp_path):
+        source = add_chunk(small_wav(tmp_path), b"LIST", info_list(INAM="Tone") + b"IART\xff\0\0\0cut")
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert kept(result, "damaged") and read_tags(result.output).fields["title"] == ["Tone"]
+
+
+class TestEveryValueArrives:
+    """Found by the review: values that overwrote each other on the way."""
+
+    BACK = PNG + b"back"
+
+    @pytest.mark.parametrize("target", ["wav", "aiff"])
+    def test_convert_loss_front_and_back_cover_both_arrive(self, tmp_path, target):
+        from mutagen.flac import FLAC, Picture
+
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=0.5)
+        audio = FLAC(source)
+        for kind, data in ((3, PNG), (4, self.BACK)):
+            picture = Picture()
+            picture.data, picture.mime, picture.type = data, "image/png", kind
+            audio.add_picture(picture)
+        audio.save()
+        result = ac.convert_file(source, target, ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        assert {(c.kind, c.data) for c in read_tags(result.output).covers} == {(3, PNG), (4, self.BACK)}
+
+    def test_convert_loss_mp4_fields_with_one_name_both_arrive(self, tmp_path):
+        from mutagen.mp4 import MP4, MP4FreeForm
+
+        source = make_tone(str(tmp_path / "t.m4a"), rate=44100, seconds=0.5)
+        audio = MP4(source)
+        audio["\xa9ART"] = ["Main"]
+        audio["----:com.apple.iTunes:ARTIST"] = [MP4FreeForm(b"Other")]
+        audio["cpil"] = True
+        audio["pgap"] = True
+        audio.save()
+        result = ac.convert_file(source, "aiff", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        fields = read_tags(result.output).fields
+        assert sorted(fields["artist"]) == ["Main", "Other"]
+        assert fields["compilation"] == ["1"] and fields["pgap"] == ["1"]
+
+    def test_convert_loss_mp4_tags_mutagen_cannot_name_keep_the_original(self, tmp_path):
+        plain = make_tone(str(tmp_path / "plain.m4a"), rate=44100, seconds=0.5)
+        source = str(tmp_path / "t.m4a")
+        subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", plain, "-c", "copy", "-metadata",
+                        "title=Tone", "-movflags", "use_metadata_tags", "-f", "mp4", source], check=True)
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG))
+
+    def test_convert_loss_mp4_with_a_second_track_keeps_the_original(self, tmp_path):
+        plain = make_tone(str(tmp_path / "plain.m4a"), rate=44100, seconds=0.5)
+        source = str(tmp_path / "t.m4a")
+        subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", plain, "-map", "0:a", "-map", "0:a",
+                        "-c", "copy", source], check=True)
+        assert kept(ac.convert_file(source, "flac", ffmpeg=FFMPEG), "additional tracks")
+
+    def test_convert_loss_track_numbers(self, tmp_path):
+        from mutagen.flac import FLAC
+
+        def run(name, **tags):
+            source = make_tone(str(tmp_path / name), rate=44100, bits=16, seconds=0.3)
+            audio = FLAC(source)
+            audio.update(tags)
+            audio.save()
+            return ac.convert_file(source, "aiff", ffmpeg=FFMPEG)
+
+        twice = run("a.flac", tracknumber="3/12", tracktotal="12")
+        assert twice.removed_original, twice.reason
+        fields = read_tags(twice.output).fields
+        assert (fields["tracknumber"], fields["tracktotal"]) == (["3"], ["12"])
+        assert kept(run("b.flac", tracknumber=["3", "5"]), "tracknumber")
+
+    def test_convert_loss_info_with_both_track_fields(self, tmp_path):
+        source = add_chunk(small_wav(tmp_path), b"LIST", info_list(ITRK="3", IPRT="3/12"))
+        result = ac.convert_file(source, "aiff", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        assert read_tags(result.output).fields["tracktotal"] == ["12"]
+
+    def test_convert_loss_names_flac_does_not_allow_keep_the_original(self, tmp_path):
+        from mutagen.id3 import TIPL, TIT2, TXXX
+        from mutagen.mp3 import MP3
+
+        source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
+        audio = MP3(source)
+        audio.tags.add(TIT2(encoding=3, text=["Tone"]))
+        audio.tags.add(TXXX(encoding=3, desc="Stückzahl", text=["7"]))
+        audio.tags.add(TIPL(encoding=3, people=[["producer", "Someone"]]))
+        audio.save()
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert kept(result, "stückzahl", "TIPL")
+        assert read_tags(result.output).fields["title"] == ["Tone"]
+
+    def test_convert_loss_unreadable_id3_frames_keep_the_original(self, tmp_path):
+        from mutagen.id3 import ID3
+
+        source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
+        ID3(source).delete(source)
+        frame = b"QQQQ" + (4).to_bytes(4, "big") + b"\0\0data"
+        data = open(source, "rb").read()
+        with open(source, "wb") as handle:
+            handle.write(b"ID3\x04\0\0" + bytes([0, 0, 0, len(frame)]) + frame + data)
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "unreadable ID3")
+
+    def test_convert_loss_a_field_that_does_not_arrive_keeps_the_original(self, tmp_path, monkeypatch):
+        """The read-back, with a writer that forgets everything."""
+        from hires import audio_tags
+        from test_audio_convert import tag_flac
+
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=0.5)
+        tag_flac(source)
+        monkeypatch.setattr(audio_tags, "_write", lambda *_a: [])
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "artist", "cover")
+
+
 class TestApeAndRawAac:
     def test_convert_loss_apev2_of_an_mp3_reaches_flac_and_aiff(self, tmp_path):
         from mutagen.apev2 import APEv2, APEValue, BINARY
@@ -172,16 +313,26 @@ class TestApeAndRawAac:
             assert tags.fields["date"] == ["2020"] and tags.fields["mp3gain_minmax"] == ["100,200"]
             assert tags.covers[0].data == PNG and tags.covers[0].mime == "image/png"
 
-    def test_convert_loss_id3_of_a_raw_aac_is_read(self, tmp_path):
+    def test_convert_loss_id3_of_a_raw_aac_reaches_the_flac(self, tmp_path):
         from mutagen.id3 import ID3, TIT2
 
         source = make_tone(str(tmp_path / "t.aac"), rate=44100, codec="aac")
         tags = ID3()
         tags.add(TIT2(encoding=3, text=["Tone"]))
         tags.save(source)
-        # Not converted here: mutagen only guesses the length of raw AAC, so the
-        # length check may refuse the file (its original stays then).
-        assert read_tags(source).fields["title"] == ["Tone"]
+        assert ac.probe(source).codec == "aac", "mutagen alone takes it for an MP3"
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        assert read_tags(result.output).fields["title"] == ["Tone"]
+
+    def test_convert_loss_binary_ape_item_keeps_the_original(self, tmp_path):
+        from mutagen.apev2 import APEv2, APEValue, BINARY
+
+        source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
+        ape = APEv2()
+        ape["Some Tool"] = APEValue(b"\x00\x01\x02", BINARY)
+        ape.save(source)
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "Some Tool")
 
 
 class TestChapters:
@@ -213,6 +364,15 @@ class TestChapters:
         assert data.count(b"chpl") == 1
         with open(source, "wb") as handle:
             handle.write(data.replace(b"chpl", b"free"))
+        self.skipped(source)
+
+    def test_convert_loss_chapters_written_as_text_count_too(self, tmp_path):
+        from mutagen.flac import FLAC
+
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=0.5)
+        audio = FLAC(source)
+        audio.update({"CHAPTER001": "00:00:00.000", "CHAPTER001NAME": "Part 0"})
+        audio.save()
         self.skipped(source)
 
     def test_convert_loss_the_user_is_told_why(self, tmp_path):
