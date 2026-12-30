@@ -11,6 +11,8 @@ AIFF chunk layout is read here, because mutagen keeps its own reader private.
 
 from __future__ import annotations
 
+import io
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -26,16 +28,26 @@ _INFO_NAMES = {
 }
 _AIFF_NAMES = {b"NAME": "title", b"AUTH": "artist", b"(c) ": "copyright", b"ANNO": "comment"}
 
+#: More chunks or texts than any real file has; the rest counts as unreadable,
+#: so a crafted file cannot hold up a folder run.
+_MAX_CHUNKS = 10_000
+_MAX_TEXTS = 1_000
+
 
 @dataclass
 class SideData:
     fields: Dict[str, List[str]] = field(default_factory=dict)
     #: Things that were seen but have no text form; the original must stay.
     dropped: List[str] = field(default_factory=list)
+    texts: int = 0
 
     def add_text(self, name: str, raw: bytes, label: str) -> None:
         raw = raw.rstrip(b"\0 ")
         if not raw:
+            return
+        self.texts += 1
+        if self.texts > _MAX_TEXTS:
+            self.dropped.append(f"{label} text beyond the first {_MAX_TEXTS}")
             return
         try:
             text = raw.decode("utf-8")
@@ -65,6 +77,9 @@ def chunks(path: str) -> Tuple[bytes, List[Tuple[bytes, int, int]]]:
         while at < end:
             handle.seek(at)
             header = handle.read(8)
+            if len(found) >= _MAX_CHUNKS:
+                found.append((b"????", at, end - at))
+                break
             if len(header) < 8 or not header[:4].strip(b"\0"):
                 rest = header
                 while rest and not rest.strip(b"\0"):
@@ -126,6 +141,8 @@ def read_chunks(path: str, has_id3: bool) -> SideData:
             id3_left -= 1
             if id3_left < 0:
                 side.dropped.append("unreadable ID3 chunk")
+            elif id3_lost_frames(read_chunk(path, offset, size)):
+                side.dropped.append("unreadable ID3 frames")
             continue
         if form == b"WAVE" and chunk_id == b"LIST":
             data = read_chunk(path, offset, size)
@@ -138,6 +155,64 @@ def read_chunks(path: str, has_id3: bool) -> SideData:
         else:  # cue, smpl, bext, iXML, MARK, INST, COMT, ...
             side.dropped.append(f"{name} chunk")
     return side
+
+
+def id3_problems(path: str) -> List[str]:
+    """What mutagen skips without a word in the ID3v2 tag at the start of ``path``."""
+    with open(path, "rb") as handle:
+        head = handle.read(10)
+        if len(head) < 10 or head[:3] != b"ID3":
+            return []
+        raw = head + handle.read(_syncsafe(head[6:10]))
+        if head[5] & 0x10:  # footer
+            handle.seek(10, 1)
+        problems = ["second ID3 tag"] if handle.read(3) == b"ID3" else []
+    if id3_lost_frames(raw):
+        problems.append("unreadable ID3 frames")
+    return problems
+
+
+def id3_lost_frames(raw: bytes) -> bool:
+    """True when the ID3v2 tag ``raw`` has more frames than mutagen hands over.
+
+    mutagen drops a frame it cannot decode, an old volume frame and the first
+    of two equal lyrics silently, so the frame headers are counted here.
+    """
+    from mutagen.id3 import ID3
+
+    if len(raw) < 10 or raw[:3] != b"ID3":
+        return False
+    tag = ID3(io.BytesIO(raw), translate=False, load_v1=False)
+    loaded = len(tag) + len(tag.unknown_frames)
+    version, flags, data = raw[3], raw[5], raw[10:10 + _syncsafe(raw[6:10])]
+    if version < 4 and flags & 0x80:  # unsynchronised as a whole
+        data = data.replace(b"\xff\x00", b"\xff")
+    if version > 2 and flags & 0x40:  # extended header
+        data = data[_syncsafe(data[:4]) if version == 4 else 4 + int.from_bytes(data[:4], "big"):]
+    # iTunes wrote plain sizes into v2.4 tags, so either way of counting will do.
+    ways = (_syncsafe, _plain) if version == 4 else (_plain,)
+    return all(_count_frames(data, 3 if version == 2 else 4, size_of) > loaded for size_of in ways)
+
+
+def _count_frames(data: bytes, width: int, size_of) -> int:
+    header = 6 if width == 3 else 10
+    at = count = 0
+    while re.fullmatch(rb"[A-Z][A-Z0-9 ]+", data[at:at + width]) and at + header <= len(data):
+        size = size_of(data[at + width:at + 2 * width])
+        count += size > 0  # an empty frame says nothing
+        at += header + size
+    return count
+
+
+def _syncsafe(raw: bytes) -> int:
+    value = 0
+    for byte in raw:
+        value = value << 7 | byte & 0x7F
+    return value
+
+
+def _plain(raw: bytes) -> int:
+    return int.from_bytes(raw, "big")
 
 
 def _printable(chunk_id: bytes) -> str:

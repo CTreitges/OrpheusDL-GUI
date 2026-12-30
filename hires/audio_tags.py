@@ -32,7 +32,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from .audio_side_data import mp4_tracks, open_audio, read_chunks
+from .audio_side_data import id3_problems, mp4_tracks, open_audio, read_chunks
 
 #: Neutral name (Vorbis comment style) <-> ID3 text frame.
 _ID3_TEXT = {
@@ -113,6 +113,7 @@ def read_tags(path: str) -> TagSet:
     elif isinstance(audio, FLAC):
         result = TagSet(fields=_from_vorbis(tags))
         result.covers = [_cover_from_picture(p) for p in audio.pictures]
+        _covers_from_comments(tags, result)
         for block in audio.metadata_blocks:
             if block.code == 5:
                 result.dropped.append("cue sheet")
@@ -120,17 +121,14 @@ def read_tags(path: str) -> TagSet:
                 result.dropped.append("application data block")
     elif tags is not None and hasattr(tags, "keys"):  # OggVorbis, OggOpus
         result = TagSet(fields=_from_vorbis(tags))
-        for raw in tags.get("metadata_block_picture", []) or []:
-            cover = _cover_from_ogg(raw)
-            if cover is not None:
-                result.covers.append(cover)
-            else:
-                result.dropped.append("unreadable cover")
+        _covers_from_comments(tags, result)
     if result.id3 is None:
         _split_numbers(result.fields)
 
     if isinstance(audio, (AAC, FLAC)):
         _merge(result, _stray_id3(path), "ID3")
+    if isinstance(audio, (AAC, FLAC, MP3)):
+        result.dropped += id3_problems(path)
     if isinstance(audio, (AAC, MP3)):
         _merge(result, _from_ape(path), "APEv2")
     if isinstance(audio, (WAVE, AIFF)):
@@ -326,8 +324,9 @@ def _from_id3(id3) -> TagSet:
         elif frame_id.startswith("T") and hasattr(frame, "text"):  # not TIPL/TMCL: pairs of names
             name = _ID3_NAME.get(frame_id, frame_id.lower())
             out.setdefault(name, []).extend(str(t) for t in frame.text)
-        elif frame_id == "COMM":
-            out.setdefault("comment", []).extend(str(t) for t in frame.text)
+        elif frame_id == "COMM":  # a description (iTunNORM, ...) is the name of the field
+            name = "comment" if frame.desc in ("", "ID3v1 Comment") else frame.desc.lower()
+            out.setdefault(name, []).extend(str(t) for t in frame.text)
         elif frame_id == "USLT":
             out.setdefault("lyrics", []).append(str(frame.text))
         elif frame_id == "APIC":
@@ -352,8 +351,7 @@ def _from_mp4(tags) -> TagSet:
 
     def add(name: str, texts: List[str]) -> None:
         """Atom and free-form field can share a name; keep both values."""
-        have = out.setdefault(name, [])
-        have.extend(t for t in texts if t not in have)
+        out[name] = list(dict.fromkeys(out.get(name, []) + texts))
 
     for atom, values in tags.items():
         if isinstance(values, bool):  # cpil, pgap
@@ -398,6 +396,16 @@ def _from_mp4(tags) -> TagSet:
 def _cover_from_picture(picture) -> Cover:
     return Cover(data=picture.data, mime=picture.mime or "image/jpeg",
                  kind=int(picture.type), description=picture.desc or "")
+
+
+def _covers_from_comments(comments, result: TagSet) -> None:
+    """Pictures stored as text: the way of Ogg, some programs do it in FLAC too."""
+    for raw in (comments.get("metadata_block_picture") if comments else None) or []:
+        cover = _cover_from_ogg(raw)
+        if cover is None:
+            result.dropped.append("unreadable cover")
+        elif all(cover.data != have.data for have in result.covers):
+            result.covers.append(cover)
 
 
 def _cover_from_ogg(raw: str) -> Optional[Cover]:

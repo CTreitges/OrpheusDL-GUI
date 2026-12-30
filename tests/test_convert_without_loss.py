@@ -281,6 +281,56 @@ class TestEveryValueArrives:
             handle.write(b"ID3\x04\0\0" + bytes([0, 0, 0, len(frame)]) + frame + data)
         assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "unreadable ID3")
 
+    @staticmethod
+    def raw_mp3(tmp_path, *tags):
+        """An MP3 with hand-made ID3v2.3 tags in front: ``[(frame id, body), ...]`` each."""
+        from mutagen.id3 import ID3
+
+        source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
+        ID3(source).delete(source)
+        head = b""
+        for frames in tags:
+            body = b"".join(name + len(data).to_bytes(4, "big") + b"\0\0" + data for name, data in frames)
+            size = bytes(len(body) >> shift & 0x7F for shift in (21, 14, 7, 0))
+            head += b"ID3\x03\0\0" + size + body
+        data = open(source, "rb").read()
+        with open(source, "wb") as handle:
+            handle.write(head + data)
+        return source
+
+    def test_convert_loss_a_damaged_id3_title_keeps_the_original(self, tmp_path):
+        source = self.raw_mp3(tmp_path, [(b"TIT2", b"\x09Tone"), (b"TPE1", b"\0Artist")])
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "unreadable ID3 frames")
+
+    def test_convert_loss_a_second_id3_tag_keeps_the_original(self, tmp_path):
+        source = self.raw_mp3(tmp_path, [(b"TPE1", b"\0Artist")], [(b"TIT2", b"\0Tone")])
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "second ID3 tag")
+
+    def test_convert_loss_a_sound_id3_tag_does_not_keep_the_original(self, tmp_path):
+        """The frame count must not cry wolf: old years, comments, two pictures, big frames."""
+        cover = b"\0image/png\0\x03\0" + PNG + b"\0" * 300
+        source = self.raw_mp3(tmp_path, [
+            (b"TIT2", b"\0Tone"), (b"TYER", b"\x002020"), (b"TDAT", b"\x000105"), (b"TXXX", b"\0A\0B"),
+            (b"COMM", b"\0engiTunNORM\x00 0001"), (b"APIC", cover), (b"APIC", cover + b"2")])
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        fields = read_tags(result.output).fields
+        assert fields["date"] == ["2020-05-01"] and fields["itunnorm"] == [" 0001"]
+
+    def test_convert_loss_flac_cover_stored_as_text_arrives(self, tmp_path):
+        import base64
+        from mutagen.flac import FLAC, Picture
+
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=0.5)
+        picture = Picture()
+        picture.data, picture.mime, picture.type = PNG, "image/png", 3
+        audio = FLAC(source)
+        audio["metadata_block_picture"] = base64.b64encode(picture.write()).decode()
+        audio.save()
+        result = ac.convert_file(source, "wav", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        assert [c.data for c in read_tags(result.output).covers] == [PNG]
+
     def test_convert_loss_a_field_that_does_not_arrive_keeps_the_original(self, tmp_path, monkeypatch):
         """The read-back, with a writer that forgets everything."""
         from hires import audio_tags
@@ -414,6 +464,24 @@ class TestSpatialByCodec:
         assert result.status == "skipped" and "spatial" in result.reason, result
 
 
+    def test_convert_loss_dolby_hidden_in_a_pcm_wav_is_left_alone(self, tmp_path):
+        """A DTS or Dolby CD as WAV: the header says PCM stereo, ffmpeg decodes 5.1."""
+        import wave
+
+        raw = str(tmp_path / "stream.spdif")
+        subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:sample_rate=48000:duration=2", "-ac", "6", "-c:a", "ac3",
+                        "-f", "spdif", raw], check=True)
+        source = str(tmp_path / "cd.wav")
+        with wave.open(source, "wb") as handle:
+            handle.setparams((2, 2, 48000, 0, "NONE", ""))
+            handle.writeframes(open(raw, "rb").read())
+        assert (ac.probe(source).codec, ac.probe(source).channels) == ("pcm", 2)
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert result.status == "failed" and "channels changed (2 → 6)" in result.reason, result
+        assert os.path.exists(source)
+
+
 # -- M2: on the disk before the original goes --------------------------------------------
 
 class TestFlushedBeforeDelete:
@@ -439,6 +507,19 @@ class TestFlushedBeforeDelete:
         path.write_bytes(b"x")
         ac._flush(str(path))
         assert calls == [51]
+
+    def test_convert_loss_macos_write_error_is_not_glossed_over(self, tmp_path, monkeypatch):
+        import types
+
+        def broken(_fd, _what):
+            raise OSError(5, "Input/output error")
+
+        monkeypatch.setitem(sys.modules, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=broken))
+        monkeypatch.setattr(sys, "platform", "darwin")
+        path = tmp_path / "x"
+        path.write_bytes(b"x")
+        with pytest.raises(OSError):
+            ac._flush(str(path))
 
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no folder flush")
     def test_convert_loss_a_drive_without_folder_flush_still_replaces(self, tmp_path, monkeypatch):
@@ -484,7 +565,8 @@ class TestFlushedBeforeDelete:
         monkeypatch.setattr(ac, "_rename_no_replace", rename)
         monkeypatch.setattr(os, "remove", remove)
         assert ac.convert_file(source, "flac", ffmpeg=FFMPEG).removed_original
-        assert steps == ["flush data", "rename", "flush new name", "delete original"]
+        # macOS flushes the new file once more after its folder.
+        assert list(dict.fromkeys(steps)) == ["flush data", "rename", "flush new name", "delete original"]
 
     def test_convert_loss_a_failed_flush_keeps_the_original(self, tmp_path, monkeypatch):
         source = small_wav(tmp_path)
@@ -509,6 +591,62 @@ class TestFlushedBeforeDelete:
 
         monkeypatch.setattr(os, "fsync", fsync)
         assert kept(ac.convert_file(source, "flac", ffmpeg=FFMPEG), "Input/output error")
+
+
+class TestDoubtKeepsTheOriginal:
+    def test_convert_loss_an_edit_during_the_conversion_survives(self, tmp_path, monkeypatch):
+        source = small_wav(tmp_path)
+        real_run = ac._run
+
+        def run(*args):
+            outcome = real_run(*args)
+            add_chunk(source, b"LIST", info_list(INAM="Edited meanwhile"))
+            return outcome
+
+        monkeypatch.setattr(ac, "_run", run)
+        assert kept(ac.convert_file(source, "flac", ffmpeg=FFMPEG), "changed during")
+
+    def test_convert_loss_errors_ffmpeg_skips_keep_the_original(self, tmp_path):
+        source = make_tone(str(tmp_path / "t.m4a"), rate=44100, seconds=4.0)
+        size = os.path.getsize(source)
+        with open(source, "r+b") as handle:
+            handle.seek(size // 2)
+            handle.write(b"\xa5" * 3000)
+        assert kept(ac.convert_file(source, "flac", ffmpeg=FFMPEG), "ffmpeg found errors")
+
+    def test_convert_loss_a_flac_without_a_length_keeps_the_original(self, tmp_path):
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=1.0)
+        with open(source, "r+b") as handle:  # total samples: the last 36 bits before the MD5
+            handle.seek(8 + 13)
+            first = handle.read(1)[0]
+            handle.seek(8 + 13)
+            handle.write(bytes([first & 0xF0]) + b"\0" * 4)
+        assert ac.probe(source).duration == 0
+        assert kept(ac.convert_file(source, "wav", ffmpeg=FFMPEG), "no length")
+
+
+class TestHostileFiles:
+    def test_convert_loss_thousands_of_info_texts_do_not_hold_up_the_run(self, tmp_path):
+        import time
+
+        entries = b"".join(b"ICMT" + struct.pack("<I", 6) + b"%05d\0" % i for i in range(60000))
+        source = add_chunk(small_wav(tmp_path), b"LIST", b"INFO" + entries)
+        started = time.monotonic()
+        tags = read_tags(source)
+        assert time.monotonic() - started < 5, "28 s before the limit"
+        assert len(tags.fields["comment"]) <= 1000 and any("beyond" in d for d in tags.dropped)
+
+    def test_convert_loss_tag_content_cannot_forge_log_lines(self, tmp_path):
+        from mutagen.id3 import PRIV
+        from mutagen.mp3 import MP3
+
+        source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
+        audio = MP3(source)
+        audio.tags.add(PRIV(owner="x", data=b"\n|RED|forged\x00" * 5000))
+        audio.save()
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert kept(result, "PRIV") and result.reason.isprintable()
+        assert "|" not in result.reason and len(result.reason) < 300
 
 
 # -- M20: the real check, on a file that really is too short -------------------------------

@@ -241,13 +241,14 @@ def convert_file(
     if ext not in CONVERTIBLE_EXTENSIONS:
         return ConvertResult(source, "skipped", reason="not a convertible audio file")
 
+    before = _stamp(source)
     info = probe(source)
     if info is None:
         return ConvertResult(source, "failed", reason="could not read the audio stream")
     if info.channels > 2:
         return ConvertResult(source, "skipped", reason="spatial audio is kept as it is")
     if info.codec not in LOSSLESS_CODECS | LOSSY_CODECS:
-        return ConvertResult(source, "skipped", reason=f"unknown format {info.codec}, may be spatial "
+        return ConvertResult(source, "skipped", reason=f"unknown format {_clean(info.codec)}, may be spatial "
                                                        "audio (Dolby) — kept as it is")
     codec_args = ffmpeg_arguments(info, target)
     if codec_args is None:
@@ -268,15 +269,17 @@ def convert_file(
         if not claimed:
             return ConvertResult(source, "skipped", output=output,
                                  reason="already being converted (download or Convert folder)")
-        return _convert_claimed(source, target, info, tags, codec_args, output,
+        return _convert_claimed(source, before, target, info, tags, codec_args, output,
                                 keep_original, ffmpeg, cancel)
 
 
-def _convert_claimed(source, target, info, tags: TagSet, codec_args, output, keep_original, ffmpeg, cancel):
+def _convert_claimed(source, before, target, info, tags: TagSet, codec_args, output,
+                     keep_original, ffmpeg, cancel):
     partial = f"{output}.{os.getpid()}-{threading.get_ident()}.part"
     command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", source,
                "-map", "0:a:0", "-map_metadata", "-1", "-vn", *codec_args, "-f", target, partial]
-    outcome = _run(command, cancel)
+    complaints: List[str] = []
+    outcome = _run(command, cancel, complaints)
     if outcome is not None:
         _remove_quietly(partial)
         status = "cancelled" if outcome == "cancelled" else "failed"
@@ -304,12 +307,19 @@ def _convert_claimed(source, target, info, tags: TagSet, codec_args, output, kee
         return ConvertResult(source, "failed", reason=f"could not save: {exc}",
                              lossy_source=info.is_lossy)
 
+    # The copy is there, but the original may hold more: never delete the only
+    # file that still has it.
+    doubt = ""
     if lost:
-        # The copy is good, but these tags had no place in it: never delete
-        # the only file that still has them.
-        names = ", ".join(sorted(set(lost))[:6])
+        names = ", ".join(sorted({_clean(name) for name in lost})[:6])
+        doubt = f"{target.upper()} copy is without {names}"
+    elif complaints:
+        doubt = f"ffmpeg found errors in it: {_clean(complaints[-1], 200)}"
+    elif not info.duration:
+        doubt = "it names no length, so the copy could not be checked"
+    if doubt:
         return ConvertResult(source, "converted", output=output, lossy_source=info.is_lossy,
-                             reason=f"original kept: {target.upper()} copy is without {names}")
+                             reason=f"original kept: {doubt}")
 
     removed = False
     if not keep_original:
@@ -318,6 +328,9 @@ def _convert_claimed(source, target, info, tags: TagSet, codec_args, output, kee
         except OSError as exc:
             return ConvertResult(source, "converted", output=output, lossy_source=info.is_lossy,
                                  reason=f"original kept: the disk did not confirm the new file ({exc})")
+        if _stamp(source) != before:  # last look: another program may have saved into it
+            return ConvertResult(source, "converted", output=output, lossy_source=info.is_lossy,
+                                 reason="original kept: it changed during the conversion")
         try:
             os.remove(source)
             removed = True
@@ -337,7 +350,10 @@ def _verify(partial: str, source: AudioInfo, target: str) -> Optional[str]:
         return f"sample rate changed ({source.sample_rate} → {result.sample_rate})"
     if result.is_float != source.is_float:
         return "sample format changed (float ↔ integer)"
-    if result.channels < source.channels:
+    # HE-AAC may name one channel and hold two; everything else is exact. More
+    # than two means a Dolby or DTS stream hid in a WAV that says "PCM stereo".
+    if result.channels > 2 or result.channels < source.channels or (
+            result.channels != source.channels and not source.is_lossy):
         return f"channels changed ({source.channels} → {result.channels})"
     if source.bits and result.bits != source.bits:
         return f"bit depth changed ({source.bits} → {result.bits})"
@@ -347,8 +363,31 @@ def _verify(partial: str, source: AudioInfo, target: str) -> Optional[str]:
     return None
 
 
-def _run(command: List[str], cancel: Optional[threading.Event]) -> Optional[str]:
-    """Run ffmpeg without a shell; ``None`` on success, else the reason."""
+def _stamp(path: str) -> Optional[Tuple[int, int]]:
+    """Size and time of the last change, to notice an edit by another program."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def _clean(text: str, limit: int = 40) -> str:
+    """Text out of a file, safe for one log line: no control characters, no ``|COLOR|``."""
+    text = "".join(c if c.isprintable() and c != "|" else " " for c in text[:limit + 1])
+    return " ".join(text[:limit].split()) + ("…" if len(text) > limit else "")
+
+
+#: ffmpeg looks at the cover too; that one is copied as it is, not by ffmpeg.
+_ABOUT_COVERS = ("[png ", "[mjpeg ", "[gif ", "[bmp ", "[webp ", "[tiff ")
+
+
+def _run(command: List[str], cancel: Optional[threading.Event], complaints: List[str]) -> Optional[str]:
+    """Run ffmpeg without a shell; ``None`` on success, else the reason.
+
+    ``complaints`` gets what ffmpeg reported although it ended well: it skips
+    damaged parts of a file and still returns 0.
+    """
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -365,8 +404,9 @@ def _run(command: List[str], cancel: Optional[threading.Event]) -> Optional[str]
             return "cancelled"
         time.sleep(0.05)
     reader.join(timeout=2)
+    text = b"".join(stderr_lines).decode("utf-8", "replace").strip().splitlines()
+    complaints.extend(line for line in text if not line.startswith(_ABOUT_COVERS))
     if process.returncode != 0:
-        text = b"".join(stderr_lines).decode("utf-8", "replace").strip().splitlines()
         return f"ffmpeg failed: {text[-1][:200]}" if text else "ffmpeg failed"
     return None
 
@@ -380,8 +420,9 @@ def _flush(path: str) -> None:
             try:
                 fcntl.fcntl(handle.fileno(), fcntl.F_FULLFSYNC)
                 return
-            except OSError:  # network drives do not know it
-                pass
+            except OSError as exc:  # network drives do not know it
+                if exc.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+                    raise
         os.fsync(handle.fileno())
 
 
@@ -407,6 +448,8 @@ def _flush_name(path: str) -> None:
     except OSError as exc:
         if exc.errno not in _NO_FOLDER_FLUSH:
             raise
+    if sys.platform == "darwin":  # the folder flush stops at the drive's cache
+        _flush(path)
 
 
 def _remove_quietly(path: str) -> None:

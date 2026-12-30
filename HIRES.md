@@ -197,6 +197,7 @@ from any tab:
 | All tags and covers are copied with mutagen: ID3 → WAV/AIFF frame by frame (Serato cue points, ratings, lyrics included); from FLAC/MP4 every field keeps its name (`TXXX` or Vorbis comment) | ffmpeg's WAV writer cannot store a cover; DJ software reads the ID3 chunk |
 | Tags in a second place (RIFF INFO, AIFF text chunks, APEv2, ID3 on raw AAC) fill the gaps of the main tag; where they contradict it, the original stays. (An ID3v1 tag next to ID3v2 only fills gaps: it is cut and has no safe encoding) | mutagen hands over one tag per file, the rest used to vanish |
 | The new file is read back; a field or picture that did not arrive keeps the original | A gap nobody thought of must not cost a tag |
+| A file ffmpeg finds errors in, one without a length, and one that another program changed meanwhile keep the original | The copy may be incomplete, and a damaged file can still be repaired |
 | Files with chapters (audiobooks) are skipped | WAV, FLAC and AIFF have no place for them |
 | Anything the new format cannot hold (Serato's binary cue frames into FLAC, cue sheets, `cue`/`bext`/`smpl` chunks, AIFF markers) keeps the original next to the copy, with a log line | Never delete the only file that still has it |
 | Lossy sources (AAC, MP3, Opus, Vorbis) are converted with a note in the log | A WAV of a 160 kbit/s stream is still 160 kbit/s, just bigger |
