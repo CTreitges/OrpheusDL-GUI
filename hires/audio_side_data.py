@@ -175,23 +175,30 @@ def id3_problems(path: str) -> List[str]:
 def id3_lost_frames(raw: bytes) -> bool:
     """True when the ID3v2 tag ``raw`` has more frames than mutagen hands over.
 
-    mutagen drops a frame it cannot decode, an old volume frame and the first
-    of two equal lyrics silently, so the frame headers are counted here.
+    mutagen drops a frame it cannot decode and the first of two equal lyrics
+    silently, so the frame headers are counted here. Frames it merges or finds
+    empty count as well: that keeps an original too many, never one too few.
     """
     from mutagen.id3 import ID3
 
     if len(raw) < 10 or raw[:3] != b"ID3":
         return False
-    tag = ID3(io.BytesIO(raw), translate=False, load_v1=False)
+    try:
+        tag = ID3(io.BytesIO(raw), translate=False, load_v1=False)
+    except Exception:
+        return True
+    if {frame.FrameID for frame in tag.values()} & {"RVAD", "EQUA", "TRDA"}:
+        return True  # gone once mutagen translates the tag to ID3v2.4
     loaded = len(tag) + len(tag.unknown_frames)
     version, flags, data = raw[3], raw[5], raw[10:10 + _syncsafe(raw[6:10])]
     if version < 4 and flags & 0x80:  # unsynchronised as a whole
         data = data.replace(b"\xff\x00", b"\xff")
     if version > 2 and flags & 0x40:  # extended header
         data = data[_syncsafe(data[:4]) if version == 4 else 4 + int.from_bytes(data[:4], "big"):]
-    # iTunes wrote plain sizes into v2.4 tags, so either way of counting will do.
+    # iTunes wrote plain sizes into v2.4 tags. The wrong way of reading them
+    # runs off the frames early, so the higher count is the right one.
     ways = (_syncsafe, _plain) if version == 4 else (_plain,)
-    return all(_count_frames(data, 3 if version == 2 else 4, size_of) > loaded for size_of in ways)
+    return max(_count_frames(data, 3 if version == 2 else 4, size_of) for size_of in ways) > loaded
 
 
 def _count_frames(data: bytes, width: int, size_of) -> int:

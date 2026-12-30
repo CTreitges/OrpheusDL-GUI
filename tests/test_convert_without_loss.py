@@ -178,6 +178,14 @@ class TestMarkersAndBlocks:
         add_chunk(source, b"id3 ", b"ID3\x04\0\0\0\0\0\0")
         assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "ID3 chunk")
 
+    def test_convert_loss_an_id3_chunk_that_names_a_wrong_size_still_converts(self, tmp_path):
+        frame = b"TIT2" + (5).to_bytes(4, "big") + b"\0\0\0Tone"
+        source = add_chunk(small_wav(tmp_path), b"id3 ", b"ID3\x03\0\0" + bytes([0, 0, 0, len(frame) + 10]) + frame)
+        add_chunk(source, b"JUNK", b"\0" * 20)  # mutagen reads on into this one
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert result.status == "converted", result
+        assert result.removed_original or kept(result)
+
     def test_convert_loss_damaged_info_keeps_the_original(self, tmp_path):
         source = add_chunk(small_wav(tmp_path), b"LIST", info_list(INAM="Tone") + b"IART\xff\0\0\0cut")
         result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
@@ -282,36 +290,49 @@ class TestEveryValueArrives:
         assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "unreadable ID3")
 
     @staticmethod
-    def raw_mp3(tmp_path, *tags):
-        """An MP3 with hand-made ID3v2.3 tags in front: ``[(frame id, body), ...]`` each."""
+    def raw_mp3(tmp_path, *tags, version=3):
+        """An MP3 with hand-made ID3v2 tags in front: ``[(frame id, body), ...]`` each."""
         from mutagen.id3 import ID3
 
         source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
         ID3(source).delete(source)
+
+        def syncsafe(size):
+            return bytes(size >> shift & 0x7F for shift in (21, 14, 7, 0))
+
         head = b""
         for frames in tags:
-            body = b"".join(name + len(data).to_bytes(4, "big") + b"\0\0" + data for name, data in frames)
-            size = bytes(len(body) >> shift & 0x7F for shift in (21, 14, 7, 0))
-            head += b"ID3\x03\0\0" + size + body
+            body = b"".join(name + (syncsafe(len(data)) if version == 4 else len(data).to_bytes(4, "big"))
+                            + b"\0\0" + data for name, data in frames)
+            head += b"ID3" + bytes([version, 0, 0]) + syncsafe(len(body)) + body
         data = open(source, "rb").read()
         with open(source, "wb") as handle:
             handle.write(head + data)
         return source
 
-    def test_convert_loss_a_damaged_id3_title_keeps_the_original(self, tmp_path):
-        source = self.raw_mp3(tmp_path, [(b"TIT2", b"\x09Tone"), (b"TPE1", b"\0Artist")])
+    @pytest.mark.parametrize("version", [3, 4])
+    def test_convert_loss_a_damaged_id3_title_keeps_the_original(self, tmp_path, version):
+        cover = b"\0image/png\0\x03\0" + PNG + b"\0" * 300  # big: v2.3 and v2.4 write its size differently
+        source = self.raw_mp3(tmp_path, [(b"APIC", cover), (b"TIT2", b"\x09Tone"), (b"TPE1", b"\0Artist")],
+                              version=version)
         assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "unreadable ID3 frames")
 
     def test_convert_loss_a_second_id3_tag_keeps_the_original(self, tmp_path):
         source = self.raw_mp3(tmp_path, [(b"TPE1", b"\0Artist")], [(b"TIT2", b"\0Tone")])
         assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "second ID3 tag")
 
-    def test_convert_loss_a_sound_id3_tag_does_not_keep_the_original(self, tmp_path):
+    def test_convert_loss_an_old_volume_frame_keeps_the_original(self, tmp_path):
+        source = self.raw_mp3(tmp_path, [(b"TIT2", b"\0Tone"), (b"RVAD", b"\x03\x10" + b"\0\x01" * 4)])
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "unreadable ID3 frames")
+
+    @pytest.mark.parametrize("version", [3, 4])
+    def test_convert_loss_a_sound_id3_tag_does_not_keep_the_original(self, tmp_path, version):
         """The frame count must not cry wolf: old years, comments, two pictures, big frames."""
         cover = b"\0image/png\0\x03\0" + PNG + b"\0" * 300
+        date = [(b"TYER", b"\x002020"), (b"TDAT", b"\x000105")] if version == 3 else [(b"TDRC", b"\x002020-05-01")]
         source = self.raw_mp3(tmp_path, [
-            (b"TIT2", b"\0Tone"), (b"TYER", b"\x002020"), (b"TDAT", b"\x000105"), (b"TXXX", b"\0A\0B"),
-            (b"COMM", b"\0engiTunNORM\x00 0001"), (b"APIC", cover), (b"APIC", cover + b"2")])
+            (b"TIT2", b"\0Tone"), *date, (b"TXXX", b"\0A\0B"), (b"COMM", b"\0engiTunNORM\x00 0001"),
+            (b"APIC", cover), (b"APIC", cover + b"2")], version=version)
         result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
         assert result.removed_original, result.reason
         fields = read_tags(result.output).fields

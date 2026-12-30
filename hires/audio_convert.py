@@ -411,6 +411,15 @@ def _run(command: List[str], cancel: Optional[threading.Event], complaints: List
     return None
 
 
+def _errnos(*names: str) -> Set[int]:
+    return {getattr(errno, name) for name in names if hasattr(errno, name)}  # not every system has all
+
+
+#: "This drive cannot do that", as opposed to "the write failed".
+_NOT_SUPPORTED = _errnos("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "ENOTTY")
+_NO_FOLDER_FLUSH = _NOT_SUPPORTED | _errnos("EBADF", "EACCES", "EPERM")
+
+
 def _flush(path: str) -> None:
     """Have the system write ``path`` to the disk now; raises when it cannot."""
     with open(path, "r+b") as handle:  # Windows only flushes a handle it may write to
@@ -421,14 +430,9 @@ def _flush(path: str) -> None:
                 fcntl.fcntl(handle.fileno(), fcntl.F_FULLFSYNC)
                 return
             except OSError as exc:  # network drives do not know it
-                if exc.errno not in (errno.ENOTSUP, errno.EINVAL, errno.ENOTTY):
+                if exc.errno not in _NOT_SUPPORTED:
                     raise
         os.fsync(handle.fileno())
-
-
-#: A file system that cannot flush a folder says so with one of these.
-_NO_FOLDER_FLUSH = {getattr(errno, name, None) for name in (
-    "EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EBADF", "EACCES", "EPERM")}
 
 
 def _flush_name(path: str) -> None:
