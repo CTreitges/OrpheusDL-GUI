@@ -123,6 +123,9 @@ jobs:
           # log and as a file in every package (the core is not pinned, #14).
           git -C app log -1 --format='OrpheusDL core %H (%cs) %s'
           git -C app rev-parse HEAD > app/ORPHEUS_CORE_COMMIT.txt
+          # Protects playlist files when a service cuts its list short. Stops
+          # the build if the core changed in these places (patches/README.md).
+          python gui-src/patches/apply.py app
           # GUI files sit alongside orpheus.py. Use cp rather than rsync:
           # Windows runners have Git Bash but no rsync. Drop the GUI checkout's
           # own .git so it cannot clobber app/.git, and any stray virtualenv --
@@ -203,6 +206,17 @@ jobs:
       - name: Check the core provides what gui.py imports
         working-directory: app
         run: python -m hires.core_imports .
+
+      # The patch can still fit after the core changed elsewhere (a renamed
+      # function, say); its own tests notice. pytest goes into a folder of its
+      # own, so PyInstaller never sees it.
+      - name: Check the patched playlist sync
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --target ../test-tools pytest==9.2.0 -c build-constraints.txt
+          PYTHONPATH=../test-tools python patches/apply.py --test .
 
       - name: Build with PyInstaller
         working-directory: app
