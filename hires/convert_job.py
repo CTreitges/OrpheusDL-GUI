@@ -72,7 +72,7 @@ def summary_text(summary: ac.FolderSummary, target: str) -> str:
     """The closing message: counts, then why something did not convert."""
     lines = [f"{summary.converted} of {summary.found} files converted to {target.upper()}."]
     if summary.skipped:
-        lines.append(f"{summary.skipped} skipped (already {target.upper()}, target file exists, or spatial audio).")
+        lines.append(f"{summary.skipped} skipped (already {target.upper()}, target file exists, chapters, or spatial audio).")
     if summary.failed:
         lines.append(f"{summary.failed} failed — their originals are untouched.")
     if summary.cancelled:
@@ -81,8 +81,14 @@ def summary_text(summary: ac.FolderSummary, target: str) -> str:
     if lossy:
         lines.append(f"{lossy} came from a lossy source and do not sound better than before.")
     failures = [r for r in summary.results if r.status == "failed"][:5]
-    for result in failures:
+    kept = [r for r in summary.results
+            if r.reason.startswith("original kept") or (
+                r.status == "skipped" and r.reason != "target file exists"
+                and not r.reason.startswith("already"))]
+    for result in failures + kept[:5]:
         lines.append(f"• {os.path.basename(result.source)}: {result.reason}")
+    if len(kept) > 5:
+        lines.append(f"… and {len(kept) - 5} more originals kept.")
     return "\n".join(lines)
 
 
