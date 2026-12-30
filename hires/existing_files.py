@@ -7,7 +7,7 @@ music is gone. Two things made that worse with the current core:
 - It reads the setting "Ignore Existing Files" from ``general`` (since OrpheusDL
   4dbf612, 2026-08-20). The app keeps it under ``advanced``, so the switch did
   nothing and every existing file was deleted and loaded again. The core also
-  drops the app's key from settings.json at every start (:func:`keep_switch`).
+  drops the app's key from settings.json at every start (hires/core_settings.py).
 - On a retry it deletes the file even with the setting on.
 
 The core is not part of this repo, so gui.py calls :func:`install` before every
@@ -94,25 +94,6 @@ def apply_switch(downloader_settings, stored_settings) -> str:
         )
     downloader_settings.setdefault("advanced", {})[SETTING] = value
     return ""
-
-
-def keep_switch(orpheus_class) -> None:
-    """Keep the app's setting in settings.json. Safe to call again.
-
-    At every start the core writes the file anew with only the keys it knows. So
-    it gets to know this one, with the stored value; without one it is switched on.
-    """
-    original = orpheus_class.update_module_storage
-    if getattr(original, "_keeps_switch", False):
-        return
-
-    def update_module_storage(self, *args, **kwargs):
-        value = skip_existing((self.settings or {}).get("global"))
-        self.default_global_settings.setdefault("advanced", {})[SETTING] = value
-        return original(self, *args, **kwargs)
-
-    update_module_storage._keeps_switch = True
-    orpheus_class.update_module_storage = update_module_storage
 
 
 def missing_hooks(core) -> list[str]:

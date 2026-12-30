@@ -11,6 +11,8 @@ an accident -- these tests make it one.
 import os
 import re
 
+import real_app
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "build-release.yml")
 
@@ -265,11 +267,16 @@ def test_the_failure_guard_sees_a_powershell_block():
 
 
 def test_release_test_job_installs_what_the_tests_would_skip_without():
-    """Without tqdm the job skips the checks of the certificate handling in test_download_tls.py."""
+    """Without tqdm the job skips the checks of the certificate handling in test_download_tls.py.
+
+    Without the packages of the core it skips every test with the real core, as in test_existing_files.py.
+    """
     text = _workflow()
     job = text[text.index("\n  test:\n"):text.index("\n  build:\n")]
     with open(os.path.join(REPO, "tests", "test_download_tls.py"), encoding="utf-8") as handle:
         needed = set(re.findall(r'importorskip\("(\w+)"\)', handle.read()))
     needed -= {"certifi"}  # comes with requests
     assert "tqdm" in needed
+    needed |= {"pillow" if name == "PIL" else name for name in real_app.CORE_NEEDS}
     assert [name for name in sorted(needed) if not re.search(rf" {name}==[0-9]", job)] == []
+    assert '\n          CORE_TESTS: "1"' in job, "a missing core has to be a failure there, not a skip"
