@@ -148,7 +148,8 @@ def write_tags(path: str, kind: str, tags: TagSet) -> List[str]:
     lost = _write(path, kind, tags)
     arrived = read_tags(path)
     for name, values in tags.fields.items():
-        have = arrived.fields.get(name, [])
+        values = [v for v in values if v.strip()]  # an empty field says nothing
+        have = arrived.fields.get(name) or arrived.fields.get(_VORBIS_ALIASES.get(name, name), [])
         if name == "lyrics":  # several texts become one
             missing = any(v not in "\n".join(have) for v in values)
         elif name in ("date", "originaldate"):  # an ID3 timestamp has a space for the T

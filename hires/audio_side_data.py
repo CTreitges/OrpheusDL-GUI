@@ -120,7 +120,12 @@ def open_audio(path: str):
     import mutagen
     from mutagen.aac import AAC
 
-    return AAC(path) if path.lower().endswith(".aac") else mutagen.File(path)
+    if path.lower().endswith(".aac"):
+        try:
+            return AAC(path)
+        except mutagen.MutagenError:
+            pass  # an MP4 under the wrong name
+    return mutagen.File(path)
 
 
 def read_chunks(path: str, has_id3: bool) -> SideData:
@@ -224,7 +229,7 @@ def _plain(raw: bytes) -> int:
 
 def _printable(chunk_id: bytes) -> str:
     text = chunk_id.decode("latin-1").strip()
-    return text if text.isascii() and text.isprintable() and text else "unknown"
+    return text if text.isascii() and text.isprintable() and text.strip("?") else "unknown"
 
 
 def _read_info(data: bytes, side: SideData) -> None:

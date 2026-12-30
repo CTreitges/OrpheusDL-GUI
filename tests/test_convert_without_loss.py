@@ -233,7 +233,7 @@ class TestEveryValueArrives:
         source = str(tmp_path / "t.m4a")
         subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", plain, "-c", "copy", "-metadata",
                         "title=Tone", "-movflags", "use_metadata_tags", "-f", "mp4", source], check=True)
-        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG))
+        assert kept(ac.convert_file(source, "aiff", ffmpeg=FFMPEG), "without a name")
 
     def test_convert_loss_mp4_with_a_second_track_keeps_the_original(self, tmp_path):
         plain = make_tone(str(tmp_path / "plain.m4a"), rate=44100, seconds=0.5)
@@ -351,6 +351,33 @@ class TestEveryValueArrives:
         result = ac.convert_file(source, "wav", ffmpeg=FFMPEG)
         assert result.removed_original, result.reason
         assert [c.data for c in read_tags(result.output).covers] == [PNG]
+
+    def test_convert_loss_a_field_read_back_under_its_other_name_counts(self, tmp_path):
+        from mutagen.id3 import TXXX
+        from mutagen.mp3 import MP3
+
+        source = make_tone(str(tmp_path / "t.mp3"), rate=44100, seconds=0.5, codec="libmp3lame")
+        audio = MP3(source)
+        audio.tags.add(TXXX(encoding=3, desc="description", text=["From a video"]))
+        audio.save()
+        result = ac.convert_file(source, "flac", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+        assert read_tags(result.output).fields["comment"] == ["From a video"]
+
+    def test_convert_loss_an_empty_field_does_not_keep_the_original(self, tmp_path):
+        from mutagen.flac import FLAC
+
+        source = make_tone(str(tmp_path / "t.flac"), rate=44100, bits=16, seconds=0.5)
+        audio = FLAC(source)
+        audio.update({"title": "Tone", "album": ""})
+        audio.save()
+        result = ac.convert_file(source, "aiff", ffmpeg=FFMPEG)
+        assert result.removed_original, result.reason
+
+    def test_convert_loss_an_mp4_called_aac_still_converts(self, tmp_path):
+        source = make_tone(str(tmp_path / "t.m4a"), rate=44100, seconds=0.5)
+        source = shutil.move(source, str(tmp_path / "t.aac"))
+        assert ac.convert_file(source, "flac", ffmpeg=FFMPEG).removed_original
 
     def test_convert_loss_a_field_that_does_not_arrive_keeps_the_original(self, tmp_path, monkeypatch):
         """The read-back, with a writer that forgets everything."""

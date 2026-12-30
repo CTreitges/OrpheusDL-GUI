@@ -311,7 +311,7 @@ def _convert_claimed(source, before, target, info, tags: TagSet, codec_args, out
     # file that still has it.
     doubt = ""
     if lost:
-        names = ", ".join(sorted({_clean(name) for name in lost})[:6])
+        names = ", ".join(sorted({_clean(name) or "a field without a name" for name in lost})[:6])
         doubt = f"{target.upper()} copy is without {names}"
     elif complaints:
         doubt = f"ffmpeg found errors in it: {_clean(complaints[-1], 200)}"
